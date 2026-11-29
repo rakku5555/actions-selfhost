@@ -1,0 +1,111 @@
+# Self-hosted GitHub Actions runners in KVM virtual machines, one fresh VM
+# per job: the VM and its disk are deleted when the job is done.
+#
+#   cp .env.example .env    # RUNNER_URL, RUNNER_LABELS (and GITHUB_TOKEN)
+#   bash setup.sh           # or: docker compose up -d --build
+#   bash setup.sh --count 3 # 3 VMs = 3 jobs at the same time
+#
+# The container runs only QEMU, as an unprivileged user (not root) under
+# QEMU's seccomp sandbox, and gets no privileges besides /dev/kvm. The
+# runner, Docker and all jobs run in the VM with its own kernel: privileged
+# containers or binfmt registrations of a job stay inside the guest and are
+# discarded with it.
+#
+# The VMs reach the internet and nothing else: the firewall service puts an
+# nftables table into the network namespace that the vm container uses
+# (private / LAN, loopback, link-local, the host's addresses and the Docker
+# API ports are blocked; RUNNER_ALLOW_NETWORKS in .env lists exceptions). DNS
+# goes to public resolvers, not to the LAN's.
+#
+# Runner traffic has its own network (bridge "<project>_runner", no traffic
+# between its containers), apart from the host's management network and from
+# other containers. RUNNER_EGRESS_IPV4 in .env (setup.sh writes it into
+# docker-compose.override.yml) sends it from a separate host address, e.g. a
+# dedicated NIC / VLAN.
+#
+# Names come from the repository (or organization) of RUNNER_URL: setup.sh
+# writes COMPOSE_PROJECT_NAME=<repo>-runner to .env, which overrides the
+# fallback below (volume <repo>-runner_vm, containers), and the
+# runners / VMs are named <repo>-vm-<random>.
+name: gha-runner
+
+services:
+  # Owns the network namespace and isolates it with nftables (firewall.sh).
+  # NET_ADMIN applies to this container's namespace only.
+  firewall:
+    build: .
+    image: gha-runner-vm:latest
+    entrypoint: ["vm-firewall"]
+    # nft needs root with NET_ADMIN (in this namespace only). The VM cannot
+    # reach this container; QEMU runs unprivileged in the vm container.
+    user: "0:0"
+    restart: unless-stopped
+    networks: [runner]
+    # Docker's resolver (127.0.0.11) forwards only to these, from this
+    # container's namespace (so through the nftables rules); never to the
+    # host's resolvers (often the LAN router). firewall.sh refuses to start
+    # without them.
+    dns:
+      - ${VM_DNS1:-1.1.1.1}
+      - ${VM_DNS2:-8.8.8.8}
+    environment:
+      RUNNER_ALLOW_NETWORKS: ${RUNNER_ALLOW_NETWORKS:-}
+      RUNNER_HOST_ADDRESSES: ${RUNNER_HOST_ADDRESSES:-}
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run:size=1m
+    healthcheck:
+      test: ["CMD-SHELL", "socat -T2 -u ABSTRACT-CONNECT:gha-runner-egress-filter - | grep -q ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+
+  vm:
+    build: .
+    image: gha-runner-vm:latest
+    restart: unless-stopped
+    env_file: .env
+    # Same network namespace (and DNS) as the firewall: its rules apply.
+    network_mode: service:firewall
+    depends_on:
+      firewall:
+        condition: service_healthy
+    environment:
+      # Name prefix per slot (setup.sh --count): <prefix>-<random>, <prefix>-2-<random>, ...
+      # Empty: <repo>-vm (from RUNNER_URL).
+      RUNNER_NAME: ${RUNNER_NAME:-${RUNNER_NAME_PREFIX:-}}
+    # QEMU runs as the unprivileged qemu user (uid 10001, Dockerfile USER);
+    # /dev/kvm is opened through the host's kvm group (setup.sh writes KVM_GID).
+    devices:
+      - /dev/kvm
+    group_add:
+      - "${KVM_GID:?run setup.sh (it sets KVM_GID, the group of /dev/kvm)}"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      # The job's one-time runner config and the QEMU monitor; never on disk.
+      - /tmp:mode=1777,size=64m
+    volumes:
+      # Only images without secrets (base, prepared) and the running job's disk.
+      - vm:/vm
+    # A running job gets an ACPI shutdown (the runner cancels it cleanly).
+    stop_grace_period: 3m
+
+volumes:
+  vm:
+
+networks:
+  # Runner traffic only: no other containers, no traffic between endpoints,
+  # no IPv6. Options set by setup.sh (RUNNER_EGRESS_IPV4) are in
+  # docker-compose.override.yml.
+  runner:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"

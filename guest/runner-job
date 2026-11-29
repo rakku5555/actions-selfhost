@@ -1,0 +1,44 @@
+#!/bin/bash
+# Runs in every job VM (as root, from actions-runner.service): starts the
+# runner with the one-time config from the JOBDATA disk, lets it take a single
+# job, then powers the VM off. The host deletes the VM's disk afterwards.
+set -uo pipefail
+
+dev=/dev/disk/by-label/JOBDATA
+for _ in $(seq 1 30); do
+  [ -e "$dev" ] && break
+  sleep 1
+done
+if [ ! -e "$dev" ]; then
+  echo "runner-job: no job data; nothing to do"
+  exit 0
+fi
+
+dir="$(mktemp -d)"
+mount -o ro "$dev" "$dir"
+jit="$(cat "$dir/jitconfig")"
+umount "$dir"
+rmdir "$dir"
+
+# Rootless Docker (a user service of runner, started at boot) must be up
+# before the runner takes the job.
+uid="$(id -u runner)"
+export XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock"
+docker_ok=false
+for _ in $(seq 1 120); do
+  if runuser -u runner -- env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DOCKER_HOST="$DOCKER_HOST" \
+      docker info >/dev/null 2>&1; then
+    docker_ok=true
+    break
+  fi
+  sleep 1
+done
+$docker_ok || echo "runner-job: WARNING: rootless Docker is not running; jobs that use Docker will fail"
+
+echo "runner-job: starting the runner"
+cd /opt/actions-runner || { echo "runner-job: runner is not installed"; systemctl poweroff; exit 1; }
+runuser -u runner -- env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DOCKER_HOST="$DOCKER_HOST" \
+  ./run.sh --jitconfig "$jit"
+status=$?
+echo "runner-job: runner exited ($status); powering off"
+systemctl poweroff

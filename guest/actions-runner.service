@@ -1,0 +1,18 @@
+[Unit]
+Description=GitHub Actions runner (one job, then power off)
+# Docker is rootless (a user service of runner); runner-job waits for it.
+Wants=network-online.target
+After=network-online.target systemd-user-sessions.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/runner-job
+# The runner finishes the current job step on SIGINT.
+KillSignal=SIGINT
+TimeoutStopSec=60
+# Shown in the container log (serial console).
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

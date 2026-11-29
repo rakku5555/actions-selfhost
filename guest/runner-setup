@@ -1,0 +1,165 @@
+#!/bin/bash
+# Prepares the VM image (runs once in the image-build VM, as root; the VM
+# powers off afterwards). The image holds no registration or secret: every
+# job VM starts from it with a throw-away disk and its own one-time config.
+set -euo pipefail
+
+RUNNER_DIR=/opt/actions-runner
+trap 'echo "runner-setup: failed (line $LINENO)"' ERR
+
+# --- settings from the seed ISO (label cidata) -----------------------------------
+cfg="$(mktemp -d)"
+mount -o ro /dev/disk/by-label/cidata "$cfg"
+# shellcheck disable=SC1091
+. "$cfg/runner.env"
+umount "$cfg"
+rmdir "$cfg"
+: "${RUNNER_VERSION:?}" "${RUNNER_SHA256:?}"
+[[ "$RUNNER_VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || { echo "runner-setup: bad RUNNER_VERSION"; false; }
+[[ "$RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "runner-setup: bad RUNNER_SHA256"; false; }
+
+export DEBIAN_FRONTEND=noninteractive
+
+# --- updates, Docker (official repository), QEMU for foreign-architecture builds --
+echo "runner-setup: installing updates and Docker"
+apt-get update -q
+apt-get full-upgrade -y -q
+apt-get install -y -q ca-certificates curl git jq gpg qemu-user-static
+install -m 0755 -d /etc/apt/keyrings
+# Docker's repository signing key, accepted only with its published
+# fingerprint (https://docs.docker.com/engine/install/debian/) and as the only
+# primary key in the file; anything else stops the build.
+DOCKER_KEY_FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+curl -fsSL --proto =https --proto-redir =https https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+gnupg_home="$(mktemp -d)"
+fprs="$(GNUPGHOME="$gnupg_home" gpg --batch --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null \
+  | awk -F: '$1 == "pub" {p = 1; next} p && $1 == "fpr" {print $10; p = 0}')"
+rm -rf "$gnupg_home"
+if [ "$fprs" != "$DOCKER_KEY_FPR" ]; then
+  rm -f /etc/apt/keyrings/docker.asc
+  echo "runner-setup: Docker's signing key has an unexpected fingerprint (${fprs:-none}); not using it"
+  false
+fi
+echo "runner-setup: Docker signing key verified ($DOCKER_KEY_FPR)"
+chmod 0644 /etc/apt/keyrings/docker.asc
+# shellcheck disable=SC1091
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $VERSION_CODENAME stable" \
+  > /etc/apt/sources.list.d/docker.list
+apt-get update -q
+apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+  docker-ce-rootless-extras uidmap dbus-user-session slirp4netns
+
+# --- rootless Docker: the daemon runs as the runner user, not as root ----------------
+# A job (and the docker group) gets no root in the VM: containers, also
+# --privileged ones, run in the runner user's user namespace.
+echo "runner-setup: setting up rootless Docker"
+systemctl disable --now docker.service docker.socket containerd.service
+systemctl mask docker.service docker.socket containerd.service
+gpasswd -d runner docker >/dev/null 2>&1 || true
+uid="$(id -u runner)"
+home="$(getent passwd runner | cut -d: -f6)"
+grep -q '^runner:' /etc/subuid || usermod --add-subuids 100000-165535 runner
+grep -q '^runner:' /etc/subgid || usermod --add-subgids 100000-165535 runner
+# Resource limits (docker run --cpus/--memory) need these cgroup controllers.
+mkdir -p /etc/systemd/system/user@.service.d
+cat > /etc/systemd/system/user@.service.d/delegate.conf <<'EOF'
+[Service]
+Delegate=cpu cpuset io memory pids
+EOF
+# Containers may publish ports below 1024 and use ping, like with rootful Docker.
+cat > /etc/sysctl.d/90-rootless-docker.conf <<'EOF'
+net.ipv4.ip_unprivileged_port_start=0
+net.ipv4.ping_group_range=0 2147483647
+EOF
+# The daemon: a user service of runner, started at boot (linger).
+mkdir -p "$home/.config/systemd/user/default.target.wants"
+cat > "$home/.config/systemd/user/docker.service" <<'EOF'
+[Unit]
+Description=Docker Application Container Engine (Rootless)
+Documentation=https://docs.docker.com/go/rootless/
+
+[Service]
+Environment=PATH=/usr/bin:/sbin:/usr/sbin:/bin
+ExecStart=/usr/bin/dockerd-rootless.sh
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutSec=0
+RestartSec=2
+Restart=always
+StartLimitBurst=3
+StartLimitInterval=60s
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+Delegate=yes
+Type=notify
+NotifyAccess=all
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+EOF
+ln -sf ../docker.service "$home/.config/systemd/user/default.target.wants/docker.service"
+chown -R runner:runner "$home/.config"
+mkdir -p /var/lib/systemd/linger
+touch /var/lib/systemd/linger/runner
+# Tools and container jobs that expect /var/run/docker.sock find the
+# runner's daemon there (only runner can open it: /run/user/<uid> is 0700).
+echo "L /run/docker.sock - - - - /run/user/$uid/docker.sock" > /etc/tmpfiles.d/rootless-docker.conf
+# The runner (and so every job step) talks to the rootless daemon.
+docker_env="DOCKER_HOST=unix:///run/user/$uid/docker.sock
+XDG_RUNTIME_DIR=/run/user/$uid"
+sysctl -q --system
+
+# Check it now, so a broken setup never becomes the image.
+systemctl daemon-reload
+systemctl start "user@$uid.service"
+ok=false
+for _ in $(seq 1 60); do
+  if runuser -u runner -- env XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
+      docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+    ok=true
+    break
+  fi
+  sleep 2
+done
+$ok || { echo "runner-setup: rootless Docker did not start"; false; }
+systemctl stop "user@$uid.service"
+
+# --- GitHub Actions runner ---------------------------------------------------------------
+case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) exit 1 ;; esac
+echo "runner-setup: installing actions/runner $RUNNER_VERSION"
+mkdir -p "$RUNNER_DIR"
+# Downloaded to a file and checked against the SHA-256 from the release
+# (asset digest / release notes, looked up by the host) before anything is
+# unpacked; a mismatch stops the build, so the image is never made.
+archive="$(mktemp --suffix=.tar.gz)"
+curl -fsSL --proto =https --proto-redir =https --retry 3 -o "$archive" \
+  "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-${arch}-${RUNNER_VERSION}.tar.gz"
+if ! echo "$RUNNER_SHA256  $archive" | sha256sum -c --quiet -; then
+  rm -f "$archive"
+  echo "runner-setup: actions/runner $RUNNER_VERSION archive does not match its SHA-256; not installed"
+  false
+fi
+echo "runner-setup: actions/runner archive verified (SHA-256 $RUNNER_SHA256)"
+tar -xzf "$archive" -C "$RUNNER_DIR" --no-same-owner
+rm -f "$archive"
+# Tries several libicu versions; the "Unable to locate package" lines are expected.
+"$RUNNER_DIR/bin/installdependencies.sh" >/dev/null 2>&1
+chown -R runner:runner "$RUNNER_DIR"
+# Environment of every job step (read by the runner).
+echo "$docker_env" > "$RUNNER_DIR/.env"
+chown root:root "$RUNNER_DIR/.env"
+chmod 0644 "$RUNNER_DIR/.env"
+
+# --- job VMs: run the runner once, nothing else ---------------------------------------
+systemctl enable actions-runner.service
+systemctl disable ssh.service ssh.socket >/dev/null 2>&1 || true
+touch /etc/cloud/cloud-init.disabled
+
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+fstrim -a >/dev/null 2>&1 || true
+
+echo "runner-setup: ready"
