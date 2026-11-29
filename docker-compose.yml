@@ -17,9 +17,8 @@
 # API ports are blocked; RUNNER_ALLOW_NETWORKS in .env lists exceptions). DNS
 # goes to public resolvers, not to the LAN's.
 #
-# Runner traffic has its own network (bridge "<project>_runner", no traffic
-# between its containers), apart from the host's management network and from
-# other containers. RUNNER_EGRESS_IPV4 in .env (setup.sh writes it into
+# Runner traffic has its own network (bridge "<project>_runner", one per
+# slot), apart from the host's management network and from other containers. RUNNER_EGRESS_IPV4 in .env (setup.sh writes it into
 # docker-compose.override.yml) sends it from a separate host address, e.g. a
 # dedicated NIC / VLAN.
 #
@@ -101,11 +100,6 @@ volumes:
   vm:
 
 networks:
-  # Runner traffic only: no other containers, no traffic between endpoints,
-  # no IPv6. Options set by setup.sh (RUNNER_EGRESS_IPV4) are in
-  # docker-compose.override.yml.
   runner:
     driver: bridge
     enable_ipv6: false
-    driver_opts:
-      com.docker.network.bridge.enable_icc: "false"
