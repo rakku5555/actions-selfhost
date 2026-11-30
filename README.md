@@ -186,7 +186,7 @@ bash setup.sh
 | --- | --- |
 | ログ（VM のコンソール） | `docker compose logs -f vm`（2 台目以降は `-p REPO-runner-2`） |
 | イメージ作成のログ | `docker compose -p REPO-runner-image logs -f builder` |
-| 停止 / 起動 | `docker compose stop` / `docker compose start`（実行中の job はキャンセルされ、VM は削除） |
+| 停止 / 起動 | `docker compose stop` / `docker compose start`（実行中の job はキャンセルされ、VM は削除。GitHub のランナー登録は停止の直後に消えます。ホストのシャットダウンも同じ。消せずに残った登録は次の起動時に消します） |
 | 再ビルド・再起動 | `bash setup.sh` |
 | 完全に削除 | 各スロットで `docker compose down -v`、続けて `docker compose -p REPO-runner-image --profile builder down` と `docker volume rm REPO-runner_golden` |
 

@@ -148,7 +148,30 @@ if [ "$ROLE" = job ]; then
     '$l | split(",") | map(select(. != "")) | unique')"
 fi
 
-# --- signals: shut the VM down cleanly -----------------------------------------------
+# --- runner registration ---------------------------------------------------------------
+runner_id="" # the registered runner of the running job (job role)
+
+# Removes a runner from GitHub. 404 (already gone) counts as done; 422 (still
+# running a job) and network errors are retried while $2 tries are left.
+delete_runner() { # $1 runner id, $2 tries (default 1)
+  local id=$1 tries=${2:-1} code
+  while :; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --proto =https --max-redirs 0 -X DELETE \
+      -H "Authorization: Bearer $GITHUB_TOKEN" \
+      -H 'Accept: application/vnd.github+json' \
+      -H 'X-GitHub-Api-Version: 2022-11-28' \
+      "$API/$scope/actions/runners/$id" 2>/dev/null)" || code=000
+    case "$code" in 204|404) return 0 ;; esac
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] || return 1
+    sleep 3
+  done
+}
+
+# --- signals: docker stop / host shutdown ------------------------------------------------
+# The runner registration goes first (the network may be gone soon, e.g. when
+# the host shuts down), then the VM gets an ACPI shutdown. run_vm kills it if
+# it is not off in time, so the cleanup ends within stop_grace_period.
 stopping=false
 qemu_pid=""
 powerdown() {
@@ -157,7 +180,14 @@ powerdown() {
 }
 # shellcheck disable=SC2329 # called by the trap below
 on_signal() {
+  $stopping && return
   stopping=true
+  log "stop requested"
+  # An idle runner is removed right away; a busy one (422) after its VM is off.
+  if [ -n "$runner_id" ] && delete_runner "$runner_id"; then
+    log "runner registration removed"
+    runner_id=""
+  fi
   if [ -n "$qemu_pid" ] && kill -0 "$qemu_pid" 2>/dev/null; then
     log "shutting down the VM"
     powerdown
@@ -190,6 +220,7 @@ run_vm() {
     log "waiting for the egress filter (firewall container)"
     pause 5
   done
+  $stopping && return 1 # no new VM once a stop was requested
   : > "$LOG"
   # -nodefaults: no default NIC, CD-ROM, parallel port or other unused
   # emulated devices (only the ones listed here).
@@ -207,7 +238,13 @@ run_vm() {
     -monitor "unix:$MONITOR,server,nowait" &
   qemu_pid=$!
   while kill -0 "$qemu_pid" 2>/dev/null; do
-    if [ -z "$hard" ] && [ "$SECONDS" -ge "$deadline" ]; then
+    if [ -z "$hard" ] && $stopping; then
+      # Stop requested (also when the signal came just before qemu_pid was
+      # set): 100 s for the ACPI shutdown, leaving time within the 3 min
+      # stop_grace_period to remove the disk and the runner registration.
+      powerdown
+      hard=$((SECONDS + 100))
+    elif [ -z "$hard" ] && [ "$SECONDS" -ge "$deadline" ]; then
       log "time limit reached; shutting down the VM"
       powerdown
       hard=$((SECONDS + 180))
@@ -392,8 +429,28 @@ fi
 clean_vm_dir() { find "$VM" -mindepth 1 -delete 2>/dev/null || true; }
 clean_vm_dir
 
+# Registrations this slot left behind when it could not remove them (killed,
+# power loss, no network while the host shut down): offline runners named
+# "$RUNNER_NAME-<6 hex>" (only this slot's names; other slots add "-2", ...).
+remove_stale_runners() {
+  local page=1 json id
+  while :; do
+    json="$(api GET "$scope/actions/runners?per_page=100&page=$page" 2>/dev/null)" || return 0
+    while read -r id; do
+      [ -n "$id" ] || continue
+      delete_runner "$id" && log "removed the stale runner registration $id"
+    done < <(jq -r --arg p "$RUNNER_NAME-" '.runners[]
+        | select(.status == "offline" and (.name | startswith($p))
+                 and (.name | ltrimstr($p) | test("^[0-9a-f]{6}$")))
+        | .id' <<<"$json")
+    [ "$(jq '.runners | length' <<<"$json")" -eq 100 ] || return 0
+    page=$((page + 1))
+  done
+}
+remove_stale_runners
+
 run_job() { # $1 prepared image
-  local name body resp runner_id dir started key=""
+  local name body resp dir started key=""
   name="$RUNNER_NAME-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
   body="$(jq -nc --arg name "$name" --argjson gid "$group_id" --argjson labels "$labels_json" \
     '{name: $name, runner_group_id: $gid, labels: $labels, work_folder: "_work"}')"
@@ -402,6 +459,7 @@ run_job() { # $1 prepared image
     return 1
   fi
   runner_id="$(jq -r .runner.id <<<"$resp")"
+  [[ "$runner_id" =~ ^[0-9]{1,15}$ ]] || { log "unexpected runner id from GitHub"; runner_id=""; return 1; }
 
   # The config goes to the VM on a small ISO in tmpfs, never to the volume.
   dir="$(mktemp -d -p "$RUN")"
@@ -427,7 +485,8 @@ run_job() { # $1 prepared image
   if [ ! -s "$VM/job.qcow2" ] || { [ "$ENCRYPT" = 1 ] && [ -z "$key" ]; }; then
     log "could not create the job disk"
     rm -f "$VM/job.qcow2" "$RUN/job.iso" "$RUN/job.key"
-    api DELETE "$scope/actions/runners/$runner_id" >/dev/null 2>&1 || true
+    delete_runner "$runner_id" 3 || true
+    runner_id=""
     return 1
   fi
   log "runner $name: VM started ($CPUS CPU, $MEMORY memory${key:+, encrypted disk})"
@@ -437,8 +496,12 @@ run_job() { # $1 prepared image
 
   rm -f "$VM/job.qcow2" "$RUN/job.iso" "$RUN/job.key"
   # Normally GitHub already removed it after the job; this covers a VM that
-  # stopped before taking one.
-  api DELETE "$scope/actions/runners/$runner_id" >/dev/null 2>&1 || true
+  # stopped before taking one, and a stop (docker stop / host shutdown). A
+  # cancelled job can keep it "busy" for a few seconds, hence the retries.
+  if [ -n "$runner_id" ] && ! delete_runner "$runner_id" 4; then
+    log "runner $name: could not remove the registration (removed at the next start)"
+  fi
+  runner_id=""
   log "runner $name: VM and disk removed"
   [ $((SECONDS - started)) -ge 90 ]
 }
