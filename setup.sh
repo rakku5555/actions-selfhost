@@ -3,14 +3,20 @@
 #
 #   bash setup.sh                                  # settings from .env
 #   bash setup.sh https://github.com/OWNER/REPO    # or an organization URL
-#   bash setup.sh --count 3                        # 3 VMs = 3 parallel jobs
+#   bash setup.sh --x64 3 --arm64 1                # VMs per architecture
 #
-# Every job gets a fresh VM that is deleted afterwards (one-time runners).
+# Every job gets a fresh Ubuntu 26.04 LTS VM that is deleted afterwards
+# (one-time runners). Workflows choose the architecture by its label:
+# `runs-on: ubuntu-x64` or `runs-on: ubuntu-arm64`. The host's architecture
+# runs with KVM, the other one is emulated by QEMU (slow).
+# --x64 N / --arm64 N: VMs (= parallel jobs) per architecture, 0 for none
+# (--count is --x64). Default: as many as exist, at least 1 of each.
 # Each slot is its own Compose project named after the repository (or the
-# organization) of RUNNER_URL: <repo>-runner, <repo>-runner-2, ... Its volume
-# (<repo>-runner_vm) and containers carry that name; the runners and
-# VMs are named <repo>-vm-<random>, <repo>-vm-2-<random>, ...
-# The prepared VM image is built once for all slots by <repo>-runner-image
+# organization) of RUNNER_URL: <repo>-runner, <repo>-runner-2, ... for x64,
+# <repo>-runner-arm64, <repo>-runner-arm64-2, ... for arm64. Its volume
+# (<project>_vm) and containers carry that name; the runners and VMs are
+# named <repo>-vm-<random>, <repo>-vm-2-<random>, <repo>-vm-arm64-<random>, ...
+# The prepared VM images are built once for all slots by <repo>-runner-image
 # (volume <repo>-runner_golden, read-only in the slots).
 #
 # Token (GITHUB_TOKEN in .env), first found wins: GITHUB_TOKEN (environment
@@ -26,12 +32,16 @@ cd "$(dirname "$0")"
 die() { echo "setup: $*" >&2; exit 1; }
 
 url=""
-count="${RUNNER_COUNT:-}"
+count_x64="${RUNNER_COUNT:-}"
+count_arm64=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --count) count="${2:-}"; shift 2 ;;
-    --count=*) count="${1#--count=}"; shift ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    --count|--x64) count_x64="${2:-}"; shift 2 ;;
+    --count=*|--x64=*) count_x64="${1#*=}"; shift ;;
+    --arm64) count_arm64="${2:-}"; shift 2 ;;
+    --arm64=*) count_arm64="${1#*=}"; shift ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -*) die "unknown option $1 (see --help)" ;;
     *) url="$1"; shift ;;
   esac
 done
@@ -135,8 +145,13 @@ code="$(curl -s -o /dev/null -w '%{http_code}' \
   "https://api.github.com/$scope/actions/runners?per_page=1")"
 [ "$code" = 200 ] || die "the token cannot manage the runners of $url (HTTP $code); needed: repository \"Administration: Read and write\" or organization \"Self-hosted runners: Read and write\""
 env_set GITHUB_TOKEN "$token"
-# Not used any more (one-time runners need no registration token).
+# Not used any more (one-time runners need no registration token; the only
+# label is ubuntu-<arch>).
 sed -i '/^RUNNER_TOKEN=/d' .env
+if grep -q '^RUNNER_LABELS=' .env; then
+  echo "setup: RUNNER_LABELS is not used any more (labels: ubuntu-x64 / ubuntu-arm64); removed from .env"
+  sed -i '/^RUNNER_LABELS=/d' .env
+fi
 
 # This host's own addresses (also public ones): the VMs may not reach them
 # (SSH, the Docker API or other services of the host).
@@ -169,18 +184,45 @@ fi
 
 prefix="$(env_get RUNNER_NAME_PREFIX)"
 prefix="${prefix:-$slug-vm}"
-project_of() { if [ "$1" = 1 ]; then echo "$base_project"; else echo "$base_project-$1"; fi; }
-name_of() { if [ "$1" = 1 ]; then echo "$prefix"; else echo "$prefix-$1"; fi; }
-
-# Without --count: keep as many slots as exist (at least 1).
-if [ -z "$count" ]; then
-  count=1
-  while docker volume inspect "$(project_of $((count + 1)))_vm" >/dev/null 2>&1; do
-    count=$((count + 1))
+# Slot $2 of architecture $1: Compose project and runner name prefix.
+project_of() {
+  local p="$base_project"
+  [ "$1" = x64 ] || p="$p-$1"
+  if [ "$2" = 1 ]; then echo "$p"; else echo "$p-$2"; fi
+}
+name_of() {
+  local p="$prefix"
+  [ "$1" = x64 ] || p="$p-$1"
+  if [ "$2" = 1 ]; then echo "$p"; else echo "$p-$2"; fi
+}
+existing_slots() { # $1 arch: slots with a volume (at least 1)
+  local n=1
+  while docker volume inspect "$(project_of "$1" $((n + 1)))_vm" >/dev/null 2>&1; do
+    n=$((n + 1))
   done
-fi
-[[ "$count" =~ ^[1-9][0-9]?$ ]] || die "--count must be 1-99"
-echo "setup: $url, $count slot(s)"
+  echo "$n"
+}
+
+case "$(uname -m)" in
+  x86_64) host_arch=x64 ;;
+  aarch64) host_arch=arm64 ;;
+  *) die "unsupported host architecture $(uname -m)" ;;
+esac
+# Without --x64 / --arm64: keep as many slots as exist (at least 1 of each).
+[ -n "$count_x64" ] || count_x64="$(existing_slots x64)"
+[ -n "$count_arm64" ] || count_arm64="$(existing_slots arm64)"
+[[ "$count_x64" =~ ^[0-9]{1,2}$ ]] || die "--x64 must be 0-99"
+[[ "$count_arm64" =~ ^[0-9]{1,2}$ ]] || die "--arm64 must be 0-99"
+count_x64=$((10#$count_x64)) count_arm64=$((10#$count_arm64))
+[ $((count_x64 + count_arm64)) -gt 0 ] || die "no slots: --x64 and --arm64 are both 0"
+archs=()
+[ "$count_x64" -eq 0 ] || archs+=(x64)
+[ "$count_arm64" -eq 0 ] || archs+=(arm64)
+count_of() { if [ "$1" = x64 ]; then echo "$count_x64"; else echo "$count_arm64"; fi; }
+echo "setup: $url, $count_x64 x64 slot(s) (runs-on: ubuntu-x64), $count_arm64 arm64 slot(s) (runs-on: ubuntu-arm64)"
+for a in "${archs[@]}"; do
+  [ "$a" = "$host_arch" ] || echo "setup: $a VMs are emulated on this $host_arch host (QEMU TCG): many times slower"
+done
 
 # --- start ---------------------------------------------------------------------------------------
 docker compose build -q
@@ -211,11 +253,18 @@ docker run --rm --user 0:0 --network none --entrypoint sh -v "$golden_volume:/go
   -c 'chown -R 10001:10001 /golden && chmod 0700 /golden' \
   || die "could not hand the volume $golden_volume over to the qemu user"
 docker compose -p "$builder_project" --profile builder down --remove-orphans >/dev/null 2>&1 || true
-RUNNER_NAME="$prefix" docker compose -p "$builder_project" --profile builder up -d firewall builder
-echo "setup: $builder_project prepares the VM image for all slots"
+builders=()
+for a in "${archs[@]}"; do builders+=("builder-$a"); done
+RUNNER_NAME="$prefix" docker compose -p "$builder_project" --profile builder up -d firewall "${builders[@]}"
+echo "setup: $builder_project prepares the VM images (${archs[*]}) for all slots"
 
-for i in $(seq 1 "$count"); do
-  project="$(project_of "$i")"
+slots=() # "arch index"
+for a in "${archs[@]}"; do
+  for i in $(seq 1 "$(count_of "$a")"); do slots+=("$a $i"); done
+done
+for slot in "${slots[@]}"; do
+  read -r arch i <<<"$slot"
+  project="$(project_of "$arch" "$i")"
   # Recreated (volumes kept), so changed network options take effect.
   docker compose -p "$project" down --remove-orphans >/dev/null 2>&1 || true
   # QEMU runs as uid 10001: an existing volume (older versions ran as root)
@@ -225,15 +274,21 @@ for i in $(seq 1 "$count"); do
       -c 'chown -R 10001:10001 /vm && chmod 0700 /vm' \
       || die "could not hand the volume ${project}_vm over to the qemu user"
   fi
-  RUNNER_NAME="$(name_of "$i")" docker compose -p "$project" up -d
+  RUNNER_NAME="$(name_of "$arch" "$i")" VM_ARCH="$arch" docker compose -p "$project" up -d
 done
 echo "setup: started; the first start prepares the VM image (Docker, runner) and takes several minutes"
 
 fatal='^vm: .*(missing|invalid|must be|must not|mismatch|not accessible|not writable|not found)'
 builder_ok=true
 failed=()
-for i in $(seq 1 "$count"); do
-  project="$(project_of "$i")"
+for slot in "${slots[@]}"; do
+  read -r arch i <<<"$slot"
+  project="$(project_of "$arch" "$i")"
+  if [ "$arch" != "$host_arch" ]; then
+    # Emulated: its first image takes hours; not waited for.
+    echo "setup: $project (emulated $arch) starts taking jobs once its VM image is ready; follow it with: docker compose -p $builder_project logs -f builder-$arch"
+    continue
+  fi
   ok=false
   for _ in $(seq 1 1800); do
     logs="$(docker compose -p "$project" logs vm 2>/dev/null || true)"
@@ -246,11 +301,11 @@ for i in $(seq 1 "$count"); do
       break
     fi
     # The slots wait for the first image; stop waiting when its build failed.
-    blogs="$(docker compose -p "$builder_project" logs builder 2>/dev/null || true)"
-    if grep -qE "runner-setup: failed|preparing the VM image failed|$fatal" <<<"$blogs" \
-      || [ -z "$(docker compose -p "$builder_project" ps -q builder 2>/dev/null)" ]; then
+    blogs="$(docker compose -p "$builder_project" logs "builder-$arch" 2>/dev/null || true)"
+    if grep -qE "runner-setup: (failed|expected)|preparing the VM image failed|$fatal" <<<"$blogs" \
+      || [ -z "$(docker compose -p "$builder_project" ps -q "builder-$arch" 2>/dev/null)" ]; then
       if $builder_ok; then
-        docker compose -p "$builder_project" logs --tail 40 builder >&2 || true
+        docker compose -p "$builder_project" logs --tail 40 "builder-$arch" >&2 || true
         builder_ok=false
       fi
       break
@@ -269,10 +324,12 @@ for i in $(seq 1 "$count"); do
   fi
 done
 
-extra=$((count + 1))
-while docker volume inspect "$(project_of "$extra")_vm" >/dev/null 2>&1; do
-  echo "setup: $(project_of "$extra") also exists; remove it with: docker compose -p $(project_of "$extra") down -v"
-  extra=$((extra + 1))
+for a in x64 arm64; do
+  extra=$(($(count_of "$a") + 1))
+  while docker volume inspect "$(project_of "$a" "$extra")_vm" >/dev/null 2>&1; do
+    echo "setup: $(project_of "$a" "$extra") also exists; remove it with: docker compose -p $(project_of "$a" "$extra") down -v"
+    extra=$((extra + 1))
+  done
 done
 
 if [ "$old_project" != "$base_project" ]; then
@@ -289,4 +346,4 @@ fi
 
 $builder_ok || die "preparing the VM image failed in $builder_project (see the log above; it retries every 10 min)"
 [ ${#failed[@]} -eq 0 ] || die "did not come up: ${failed[*]} (see the log above)"
-echo "setup: done. Every job runs in a new VM that is deleted afterwards."
+echo "setup: done. Every job runs in a new Ubuntu 26.04 VM that is deleted afterwards (runs-on: ${archs[*]/#/ubuntu-})."

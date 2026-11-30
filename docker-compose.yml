@@ -1,9 +1,15 @@
 # Self-hosted GitHub Actions runners in KVM virtual machines, one fresh VM
 # per job: the VM and its disk are deleted when the job is done.
 #
-#   cp .env.example .env    # RUNNER_URL, RUNNER_LABELS (and GITHUB_TOKEN)
-#   bash setup.sh           # (needed: it creates the image volume, the builder)
-#   bash setup.sh --count 3 # 3 VMs = 3 jobs at the same time
+#   cp .env.example .env              # RUNNER_URL (and GITHUB_TOKEN)
+#   bash setup.sh                     # (needed: image volume, builders, slots)
+#   bash setup.sh --x64 3 --arm64 1   # VMs per architecture = parallel jobs
+#
+# Workflows pick the architecture with its label only:
+#   runs-on: ubuntu-x64      (Ubuntu 26.04 LTS, x86-64)
+#   runs-on: ubuntu-arm64    (Ubuntu 26.04 LTS, arm64)
+# The host's own architecture runs with KVM, the other one is emulated by
+# QEMU (slow).
 #
 # The container runs only QEMU, as an unprivileged user (not root) under
 # QEMU's seccomp sandbox, and gets no privileges besides /dev/kvm. The
@@ -25,8 +31,10 @@
 # Names come from the repository (or organization) of RUNNER_URL: setup.sh
 # writes COMPOSE_PROJECT_NAME=<repo>-runner to .env, which overrides the
 # fallback below (volume <repo>-runner_vm, containers), and the
-# runners / VMs are named <repo>-vm-<random>. The prepared images are in the
-# shared volume <repo>-runner_golden (GOLDEN_VOLUME, also set by setup.sh).
+# runners / VMs are named <repo>-vm-<random>; arm64 slots are
+# <repo>-runner-arm64[-N] with <repo>-vm-arm64-<random>. The prepared images
+# are in the shared volume <repo>-runner_golden (GOLDEN_VOLUME, also set by
+# setup.sh).
 name: gha-runner
 
 services:
@@ -75,9 +83,11 @@ services:
       firewall:
         condition: service_healthy
     environment:
-      # Name prefix per slot (setup.sh --count): <prefix>-<random>, <prefix>-2-<random>, ...
+      # Name prefix per slot (setup.sh): <prefix>-<random>, <prefix>-2-<random>, ...
       # Empty: <repo>-vm (from RUNNER_URL).
       RUNNER_NAME: ${RUNNER_NAME:-${RUNNER_NAME_PREFIX:-}}
+      # Architecture of this slot's VMs and its runs-on label (ubuntu-<arch>).
+      VM_ARCH: ${VM_ARCH:-x64}
     # QEMU runs as the unprivileged qemu user (uid 10001, Dockerfile USER);
     # /dev/kvm is opened through the host's kvm group (setup.sh writes KVM_GID).
     devices:
@@ -100,35 +110,44 @@ services:
     # A running job gets an ACPI shutdown (the runner cancels it cleanly).
     stop_grace_period: 3m
 
-  # Builds and updates the prepared VM image for all slots (one per host, own
-  # Compose project <repo>-runner-image with its own firewall; setup.sh starts
-  # it). The only container that may write the image volume.
-  builder:
-    build: .
-    image: gha-runner-vm:latest
-    profiles: [builder]
-    command: ["build"]
-    restart: unless-stopped
-    env_file: .env
-    network_mode: service:firewall
-    depends_on:
-      firewall:
-        condition: service_healthy
+  # Build and update the prepared VM image of one architecture for all slots
+  # (one per host, own Compose project <repo>-runner-image with its own
+  # firewall; setup.sh starts the ones the slots need). The only containers
+  # that may write the image volume.
+  builder-x64:
+    <<: &builder
+      build: .
+      image: gha-runner-vm:latest
+      profiles: [builder]
+      command: ["build"]
+      restart: unless-stopped
+      env_file: .env
+      network_mode: service:firewall
+      depends_on:
+        firewall:
+          condition: service_healthy
+      devices:
+        - /dev/kvm
+      group_add:
+        - "${KVM_GID:?run setup.sh (it sets KVM_GID, the group of /dev/kvm)}"
+      cap_drop: [ALL]
+      security_opt:
+        - no-new-privileges:true
+      read_only: true
+      tmpfs:
+        - /tmp:mode=1777,size=64m
+      volumes:
+        - golden:/golden
+      stop_grace_period: 3m
     environment:
       RUNNER_NAME: ${RUNNER_NAME:-${RUNNER_NAME_PREFIX:-}}
-    devices:
-      - /dev/kvm
-    group_add:
-      - "${KVM_GID:?run setup.sh (it sets KVM_GID, the group of /dev/kvm)}"
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    read_only: true
-    tmpfs:
-      - /tmp:mode=1777,size=64m
-    volumes:
-      - golden:/golden
-    stop_grace_period: 3m
+      VM_ARCH: x64
+
+  builder-arm64:
+    <<: *builder
+    environment:
+      RUNNER_NAME: ${RUNNER_NAME:-${RUNNER_NAME_PREFIX:-}}
+      VM_ARCH: arm64
 
 volumes:
   vm:

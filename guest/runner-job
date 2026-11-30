@@ -4,8 +4,9 @@
 # job, then powers the VM off. The host deletes the VM's disk afterwards.
 set -uo pipefail
 
+# Generous waits: an emulated VM (arm64 on an x64 host) boots slowly.
 dev=/dev/disk/by-label/JOBDATA
-for _ in $(seq 1 30); do
+for _ in $(seq 1 300); do
   [ -e "$dev" ] && break
   sleep 1
 done
@@ -25,7 +26,7 @@ rmdir "$dir"
 uid="$(id -u runner)"
 export XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock"
 docker_ok=false
-for _ in $(seq 1 120); do
+for _ in $(seq 1 900); do
   if runuser -u runner -- env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DOCKER_HOST="$DOCKER_HOST" \
       docker info >/dev/null 2>&1; then
     docker_ok=true

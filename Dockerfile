@@ -1,20 +1,18 @@
 # Self-hosted GitHub Actions runner in a KVM virtual machine.
 #
 # This container only runs QEMU. The runner, Docker and every job run inside
-# a Debian VM with its own kernel, so privileged containers, binfmt_misc
+# an Ubuntu 26.04 VM with its own kernel, so privileged containers, binfmt_misc
 # registrations or kernel exploits in a job reach the guest kernel, never the
 # host's. The container itself needs no privileges: only /dev/kvm.
 FROM debian:trixie-slim
 
-ARG TARGETARCH
+# QEMU for both VM architectures (VM_ARCH x64 / arm64), on either host: the
+# host's own one runs with KVM, the other one is emulated (TCG).
 RUN set -eux; \
-    case "${TARGETARCH:-amd64}" in \
-      amd64) qemu="qemu-system-x86" ;; \
-      arm64) qemu="qemu-system-arm qemu-efi-aarch64" ;; \
-      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
     apt-get update; \
-    apt-get install -y --no-install-recommends $qemu qemu-utils genisoimage curl ca-certificates socat jq nftables; \
+    apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-efi-aarch64 \
+      qemu-utils genisoimage curl ca-certificates socat jq nftables; \
+    test -s /usr/share/qemu-efi-aarch64/QEMU_EFI.fd; \
     rm -rf /var/lib/apt/lists/*
 
 COPY entrypoint.sh /usr/local/bin/vm-entrypoint

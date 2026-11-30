@@ -1,10 +1,11 @@
 #!/bin/bash
 # Container side of the runner VMs. Two roles (the first argument):
 #
-#   build   (the "builder" service, one per host) keeps the prepared image
-#           up to date in /golden: Debian updates, rootless Docker and the
-#           latest actions/runner; rebuilt weekly, for new runner releases and
-#           when guest/ changes. Only this container may write /golden.
+#   build   (the "builder-<arch>" services, one per architecture and host)
+#           keep the prepared image of VM_ARCH up to date in /golden: Ubuntu
+#           26.04 LTS with its updates, rootless Docker and the latest
+#           actions/runner; rebuilt weekly, for new runner releases and when
+#           guest/ changes. Only these containers may write /golden.
 #   job     (the "vm" service, one per slot; the default) runs one fresh VM
 #           per job, forever:
 #             1. get a just-in-time runner config from GitHub (single use:
@@ -16,10 +17,16 @@
 #           /golden is mounted read-only here: a job that broke out of its VM
 #           into QEMU still cannot change the image the next jobs start from.
 #
+# VM_ARCH (x64 or arm64) is the VM's architecture and its only runs-on label
+# (ubuntu-x64 / ubuntu-arm64). The host's own architecture runs with KVM; the
+# other one is emulated by QEMU (TCG: works on any host, many times slower).
+#
 # Nothing a job writes survives it. The volumes keep no secrets:
-#   /golden/base.qcow2           Debian cloud image (downloaded once, SHA-512 checked)
-#   /golden/golden-<time>.qcow2  prepared images (the current one and the one before)
-#   /golden/current              file name of the current prepared image
+#   /golden/base-ubuntu-26.04-<arch>.qcow2  Ubuntu cloud image (downloaded once,
+#                                           SHA-256 checked)
+#   /golden/golden-<arch>-<time>.qcow2      prepared images (the current one and
+#                                           the one before)
+#   /golden/current-<arch>                  file name of the current prepared image
 #   /vm/job.qcow2                the running job's disk (copy-on-write, LUKS
 #                                encrypted, deleted afterwards)
 # The runner config and the disk key of the job live only in /tmp (tmpfs).
@@ -46,14 +53,12 @@ esac
 # --- settings -------------------------------------------------------------------
 RUNNER_URL="${RUNNER_URL:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
-RUNNER_LABELS="${RUNNER_LABELS:-vm}"
+ARCH="${VM_ARCH:-x64}"                      # x64 or arm64 (label ubuntu-<arch>)
 RUNNER_GROUP="${RUNNER_GROUP:-}"
 CPUS="${VM_CPUS:-2}"
 MEMORY="${VM_MEMORY:-4G}"
 DISK="${VM_DISK:-64G}"
-ACCEL="${VM_ACCEL:-kvm}"   # kvm; tcg only for testing without /dev/kvm (very slow)
 ENCRYPT="${VM_DISK_ENCRYPTION:-1}"          # 1: job disks are LUKS encrypted
-MAX_HOURS="${RUNNER_MAX_HOURS:-24}"         # a VM is stopped after this (idle or not)
 IMAGE_MAX_AGE="${VM_IMAGE_MAX_AGE_DAYS:-7}" # the prepared image is rebuilt (updates)
 PIN_RUNNER="${RUNNER_VERSION:-}"            # actions/runner version; empty = latest
 
@@ -69,42 +74,63 @@ fi
 # the repository name, or the organization name (same as setup.sh).
 slug="$(printf '%s' "${repo:-$owner}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_-' '-' | cut -c1-32 \
   | sed 's/^[-_]*//; s/[-_]*$//')"
-RUNNER_NAME="${RUNNER_NAME:-${slug:-gha}-vm}"
+case "$ARCH" in
+  x64) RUNNER_NAME="${RUNNER_NAME:-${slug:-gha}-vm}" ;;
+  arm64) RUNNER_NAME="${RUNNER_NAME:-${slug:-gha}-vm-arm64}" ;;
+  *) die "invalid VM_ARCH \"$ARCH\" (x64 or arm64)" ;;
+esac
 [[ "$GITHUB_TOKEN" =~ ^[A-Za-z0-9_]{20,255}$ ]] \
   || die "GITHUB_TOKEN is missing or invalid (a token that may manage the self-hosted runners)"
 [[ "$RUNNER_NAME" =~ ^[A-Za-z0-9_.-]{1,50}$ ]] || die "invalid RUNNER_NAME"
-[[ "$RUNNER_LABELS" =~ ^[A-Za-z0-9_.,-]{1,200}$ ]] || die "invalid RUNNER_LABELS"
 [[ "$RUNNER_GROUP" =~ ^[A-Za-z0-9_.\ -]{0,64}$ ]] || die "invalid RUNNER_GROUP"
 [[ "$CPUS" =~ ^[0-9]{1,3}$ ]] || die "invalid VM_CPUS"
 [[ "$MEMORY" =~ ^[0-9]+[MG]$ ]] || die "invalid VM_MEMORY (e.g. 4G)"
 [[ "$DISK" =~ ^[0-9]+G$ ]] || die "invalid VM_DISK (e.g. 64G)"
 [[ "$ENCRYPT" =~ ^[01]$ ]] || die "invalid VM_DISK_ENCRYPTION (1 or 0)"
-[[ "$MAX_HOURS" =~ ^[1-9][0-9]{0,2}$ ]] || die "invalid RUNNER_MAX_HOURS"
 [[ "$IMAGE_MAX_AGE" =~ ^[1-9][0-9]{0,2}$ ]] || die "invalid VM_IMAGE_MAX_AGE_DAYS"
 [[ "$PIN_RUNNER" =~ ^([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})?$ ]] || die "invalid RUNNER_VERSION (e.g. 2.338.2)"
 
 case "$(uname -m)" in
-  x86_64)
-    img_arch=amd64 arch_label=X64 runner_arch=x64
+  x86_64) host_arch=x64 ;;
+  aarch64) host_arch=arm64 ;;
+  *) die "unsupported host architecture $(uname -m)" ;;
+esac
+# The host's architecture runs with KVM, the other one is emulated (TCG).
+if [ "$ARCH" = "$host_arch" ]; then ACCEL=kvm; else ACCEL=tcg; fi
+case "$ARCH" in
+  x64)
+    img_arch=amd64 runner_arch=x64
     # A VGA device stays (-nodefaults removes it): the image's BIOS GRUB
     # does not start the kernel without one. Nothing displays it.
     qemu=(qemu-system-x86_64 -machine "q35,accel=$ACCEL" -vga std)
     ;;
-  aarch64)
-    img_arch=arm64 arch_label=ARM64 runner_arch=arm64
+  arm64)
+    img_arch=arm64 runner_arch=arm64
     qemu=(qemu-system-aarch64 -machine "virt,accel=$ACCEL,gic-version=max"
       -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd)
     ;;
-  *) die "unsupported host architecture $(uname -m)" ;;
 esac
 if [ "$ACCEL" = kvm ]; then
   [ -c /dev/kvm ] || die "/dev/kvm is missing: enable virtualization (VT-x / AMD-V, or nested virtualization) on the host"
   [ -r /dev/kvm ] && [ -w /dev/kvm ] || die "/dev/kvm is not accessible from the container"
   qemu+=(-cpu host)
+  accel_note=""
 else
-  log "WARNING: VM_ACCEL=$ACCEL (software emulation, for testing only)"
-  qemu+=(-cpu max)
+  log "VM_ARCH=$ARCH on a $host_arch host: emulated by QEMU (TCG), many times slower than KVM"
+  if [ "$ARCH" = arm64 ]; then
+    # pauth-impdef: QEMU's own pointer authentication algorithm, much faster
+    # to emulate than the architected one (invisible to software).
+    qemu+=(-cpu max,pauth-impdef=on)
+  else
+    qemu+=(-cpu max)
+  fi
+  accel_note=", emulated"
 fi
+# A VM is stopped after this many hours (idle or not; KVM and emulated alike);
+# 0 = no limit.
+MAX_HOURS="${RUNNER_MAX_HOURS:-24}"
+[[ "$MAX_HOURS" =~ ^[0-9]{1,3}$ ]] || die "invalid RUNNER_MAX_HOURS (hours, 0 = no limit)"
+MAX_HOURS=$((10#$MAX_HOURS))
 
 # QEMU runs unprivileged (Dockerfile USER qemu); its disks, sockets and the
 # runner config are readable by this user only.
@@ -144,8 +170,8 @@ runner_group_id() {
 }
 if [ "$ROLE" = job ]; then
   group_id="$(runner_group_id)" || die "runner group \"$RUNNER_GROUP\" not found (or no permission)"
-  labels_json="$(jq -nc --arg l "self-hosted,Linux,$arch_label,$RUNNER_LABELS" \
-    '$l | split(",") | map(select(. != "")) | unique')"
+  # The only label: workflows use `runs-on: ubuntu-x64` / `runs-on: ubuntu-arm64`.
+  labels_json="$(jq -nc --arg l "ubuntu-$ARCH" '[$l]')"
 fi
 
 # --- runner registration ---------------------------------------------------------------
@@ -203,8 +229,8 @@ egress_filtered() {
   socat -T2 -u ABSTRACT-CONNECT:gha-runner-egress-filter - 2>/dev/null | grep -q ok
 }
 
-# Boots a VM and waits until it is off. $1 disk, $2 data ISO, $3 time limit (s),
-# $4 key file of an encrypted disk (optional). The VM is named $vm_name (QEMU
+# Boots a VM and waits until it is off. $1 disk, $2 data ISO, $3 time limit (s,
+# 0 = none), $4 key file of an encrypted disk (optional). The VM is named $vm_name (QEMU
 # process name).
 vm_name="$RUNNER_NAME"
 run_vm() {
@@ -244,7 +270,7 @@ run_vm() {
       # stop_grace_period to remove the disk and the runner registration.
       powerdown
       hard=$((SECONDS + 100))
-    elif [ -z "$hard" ] && [ "$SECONDS" -ge "$deadline" ]; then
+    elif [ -z "$hard" ] && [ "$3" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then
       log "time limit reached; shutting down the VM"
       powerdown
       hard=$((SECONDS + 180))
@@ -267,10 +293,13 @@ tail -n 0 -F "$LOG" 2>/dev/null &
 # repository) rebuilds the image.
 guest_hash="$(cat "$GUEST"/* | sha256sum | cut -c1-16)"
 
-current_golden() { # prints the path of the current prepared image
+BASE="$GOLDEN/base-ubuntu-26.04-$img_arch.qcow2"
+POINTER="$GOLDEN/current-$ARCH"
+
+current_golden() { # prints the path of the current prepared image of $ARCH
   local f
-  f="$(cat "$GOLDEN/current" 2>/dev/null)" || return 1
-  [[ "$f" =~ ^golden-[0-9]{1,12}\.qcow2$ ]] || return 1
+  f="$(cat "$POINTER" 2>/dev/null)" || return 1
+  [[ "$f" =~ ^golden-$ARCH-[0-9]{1,12}\.qcow2$ ]] || return 1
   [ -s "$GOLDEN/$f" ] && [ -s "$GOLDEN/${f%.qcow2}.info" ] || return 1
   echo "$GOLDEN/$f"
 }
@@ -286,18 +315,21 @@ golden_age_days() { # $1 image path
 
 # ==== role: build ======================================================================
 if [ "$ROLE" = build ]; then
-  # --- base image ---
-  IMAGE_URL="${VM_IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-${img_arch}.qcow2}"
-  # Left over from an interrupted build.
-  rm -f "$GOLDEN"/*.part "$GOLDEN/current.new"
-  if [ ! -s "$GOLDEN/base.qcow2" ]; then
+  # --- base image: Ubuntu 26.04 LTS cloud image (its latest build; the image
+  # build installs all updates and requires 26.04.1 or later) ---
+  IMAGE_URL="https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-${img_arch}.img"
+  # Left over from an interrupted build of this architecture, and the Debian
+  # images of older versions (not used any more).
+  rm -f "$GOLDEN/golden-$ARCH-"*.part "$BASE.part" "$POINTER.new"
+  rm -f "$GOLDEN/base.qcow2" "$GOLDEN/current" "$GOLDEN"/golden-[0-9]*.qcow2 "$GOLDEN"/golden-[0-9]*.info
+  if [ ! -s "$BASE" ]; then
     log "downloading $IMAGE_URL"
-    sums="$(curl -fsSL "${IMAGE_URL%/*}/SHA512SUMS")"
+    sums="$(curl -fsSL --proto =https "${IMAGE_URL%/*}/SHA256SUMS")"
     want="$(awk -v f="${IMAGE_URL##*/}" '$2 == f || $2 == "*" f {print $1}' <<<"$sums")"
-    [ -n "$want" ] || die "no SHA-512 for ${IMAGE_URL##*/} in SHA512SUMS"
-    curl -fL --retry 3 -o "$GOLDEN/base.qcow2.part" "$IMAGE_URL"
-    echo "$want  $GOLDEN/base.qcow2.part" | sha512sum -c --quiet - || { rm -f "$GOLDEN/base.qcow2.part"; die "checksum mismatch"; }
-    mv "$GOLDEN/base.qcow2.part" "$GOLDEN/base.qcow2"
+    [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "no SHA-256 for ${IMAGE_URL##*/} in SHA256SUMS"
+    curl -fL --proto =https --retry 3 -o "$BASE.part" "$IMAGE_URL"
+    echo "$want  $BASE.part" | sha256sum -c --quiet - || { rm -f "$BASE.part"; die "checksum mismatch"; }
+    mv "$BASE.part" "$BASE"
   fi
 
   # Prints "<version> <sha256>" of the actions/runner release (RUNNER_VERSION,
@@ -336,12 +368,16 @@ if [ "$ROLE" = build ]; then
   }
 
   build_golden() { # $1 runner version, $2 SHA-256 of its archive
-    local dir name prev f
-    name="golden-$(date +%s).qcow2"
-    log "preparing the VM image (Debian updates, rootless Docker, actions/runner $1); this takes a few minutes"
-    # The backing file is referenced as /golden/base.qcow2: the vm containers
+    local dir name prev f limit os
+    name="golden-$ARCH-$(date +%s).qcow2"
+    if [ "$ACCEL" = kvm ]; then
+      log "preparing the $ARCH VM image (Ubuntu 26.04 updates, rootless Docker, actions/runner $1); this takes a few minutes"
+    else
+      log "preparing the $ARCH VM image (Ubuntu 26.04 updates, rootless Docker, actions/runner $1); emulated: this can take hours"
+    fi
+    # The backing file is referenced by its /golden path: the vm containers
     # mount the volume at the same path.
-    qemu-img create -q -f qcow2 -F qcow2 -b "$GOLDEN/base.qcow2" "$GOLDEN/$name.part" "$DISK" \
+    qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$GOLDEN/$name.part" "$DISK" \
       || { log "could not create $GOLDEN/$name.part"; return 1; }
     dir="$(mktemp -d -p "$RUN")"
     {
@@ -377,7 +413,9 @@ if [ "$ROLE" = build ]; then
     rm -rf "$dir"
 
     vm_name="$RUNNER_NAME-image"
-    run_vm "$GOLDEN/$name.part" "$RUN/seed.iso" 7200 || true
+    # 2 hours with KVM; no limit when emulated (slow, but it gets there).
+    if [ "$ACCEL" = kvm ]; then limit=7200; else limit=0; fi
+    run_vm "$GOLDEN/$name.part" "$RUN/seed.iso" "$limit" || true
     rm -f "$RUN/seed.iso"
     if $stopping || ! grep -q 'runner-setup: ready' "$LOG"; then
       rm -f "$GOLDEN/$name.part"
@@ -385,19 +423,21 @@ if [ "$ROLE" = build ]; then
     fi
     # New file, then the pointer (atomic rename): a job VM that is starting or
     # running keeps the image it opened.
-    printf 'version=%s\nguest=%s\nbuilt=%s\n' "$1" "$guest_hash" "$(date +%s)" > "$GOLDEN/${name%.qcow2}.info"
+    os="$(sed -n 's/.*runner-setup: os: //p' "$LOG" | tail -n1 | tr -d '\r' | tr -c 'A-Za-z0-9 ().,_-' ' ' | head -c 80)"
+    printf 'version=%s\nguest=%s\nbuilt=%s\nos=%s\n' "$1" "$guest_hash" "$(date +%s)" "$os" \
+      > "$GOLDEN/${name%.qcow2}.info"
     mv "$GOLDEN/$name.part" "$GOLDEN/$name"
-    prev="$(cat "$GOLDEN/current" 2>/dev/null || true)"
-    echo "$name" > "$GOLDEN/current.new"
-    mv -f "$GOLDEN/current.new" "$GOLDEN/current"
+    prev="$(cat "$POINTER" 2>/dev/null || true)"
+    echo "$name" > "$POINTER.new"
+    mv -f "$POINTER.new" "$POINTER"
     # Older images go; the previous one stays for a VM that read the pointer
     # just before the switch (running VMs keep theirs open, also when deleted).
-    for f in "$GOLDEN"/golden-*.qcow2; do
+    for f in "$GOLDEN/golden-$ARCH-"*.qcow2; do
       [ -e "$f" ] || continue
       case "${f##*/}" in "$name"|"$prev") continue ;; esac
       rm -f "$f" "${f%.qcow2}.info"
     done
-    log "VM image ready ($name)"
+    log "$ARCH VM image ready ($name: $os)"
   }
 
   while ! $stopping; do
@@ -489,7 +529,7 @@ run_job() { # $1 prepared image
     runner_id=""
     return 1
   fi
-  log "runner $name: VM started ($CPUS CPU, $MEMORY memory${key:+, encrypted disk})"
+  log "runner $name (runs-on: ubuntu-$ARCH): VM started ($CPUS CPU, $MEMORY memory${key:+, encrypted disk}$accel_note)"
   started=$SECONDS
   vm_name="$name"
   run_vm "$VM/job.qcow2" "$RUN/job.iso" $((MAX_HOURS * 3600)) "$key" || true
@@ -509,7 +549,7 @@ run_job() { # $1 prepared image
 waited=0
 while ! $stopping; do
   if ! golden="$(current_golden)"; then
-    [ $((waited % 60)) -ne 0 ] || log "waiting for the prepared VM image (built by the builder container)"
+    [ $((waited % 600)) -ne 0 ] || log "waiting for the prepared $ARCH VM image (built by the builder-$ARCH container)"
     waited=$((waited + 5))
     pause 5
     continue
@@ -517,7 +557,7 @@ while ! $stopping; do
   waited=0
   age="$(golden_age_days "$golden")"
   [ "$age" -lt $((IMAGE_MAX_AGE * 2)) ] \
-    || log "WARNING: the prepared VM image is $age days old; is the builder container running?"
+    || log "WARNING: the prepared VM image is $age days old; is the builder-$ARCH container running?"
   if ! run_job "$golden" && ! $stopping; then
     log "the VM stopped early; next try in 60 s"
     pause 60

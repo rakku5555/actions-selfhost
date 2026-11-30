@@ -19,18 +19,27 @@ rmdir "$cfg"
 [[ "$RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "runner-setup: bad RUNNER_SHA256"; false; }
 
 export DEBIAN_FRONTEND=noninteractive
+# needrestart (Ubuntu): restart services itself, never ask.
+export NEEDRESTART_MODE=a
 
 # --- updates, Docker (official repository), QEMU for foreign-architecture builds --
 echo "runner-setup: installing updates and Docker"
 apt-get update -q
 apt-get full-upgrade -y -q
-apt-get install -y -q ca-certificates curl git jq gpg qemu-user-static
+. /etc/os-release
+echo "runner-setup: os: $PRETTY_NAME"
+if [ "${ID:-}" != ubuntu ] || [[ ! "${VERSION:-}" =~ ^26\.04\.[1-9][0-9]*\  ]]; then
+  echo "runner-setup: expected Ubuntu 26.04.1 LTS or a later 26.04 point release, found ${PRETTY_NAME:-unknown}"
+  false
+fi
+apt-get install -y -q ca-certificates curl git jq gpg
+apt-get install -y -q qemu-user-static || apt-get install -y -q qemu-user-binfmt
 install -m 0755 -d /etc/apt/keyrings
 # Docker's repository signing key, accepted only with its published
-# fingerprint (https://docs.docker.com/engine/install/debian/) and as the only
+# fingerprint (https://docs.docker.com/engine/install/ubuntu/) and as the only
 # primary key in the file; anything else stops the build.
 DOCKER_KEY_FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
-curl -fsSL --proto =https --proto-redir =https https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+curl -fsSL --proto =https --proto-redir =https https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 gnupg_home="$(mktemp -d)"
 fprs="$(GNUPGHOME="$gnupg_home" gpg --batch --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null \
   | awk -F: '$1 == "pub" {p = 1; next} p && $1 == "fpr" {print $10; p = 0}')"
@@ -42,9 +51,7 @@ if [ "$fprs" != "$DOCKER_KEY_FPR" ]; then
 fi
 echo "runner-setup: Docker signing key verified ($DOCKER_KEY_FPR)"
 chmod 0644 /etc/apt/keyrings/docker.asc
-# shellcheck disable=SC1091
-. /etc/os-release
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $VERSION_CODENAME stable" \
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
   > /etc/apt/sources.list.d/docker.list
 apt-get update -q
 apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
@@ -68,9 +75,14 @@ cat > /etc/systemd/system/user@.service.d/delegate.conf <<'EOF'
 Delegate=cpu cpuset io memory pids
 EOF
 # Containers may publish ports below 1024 and use ping, like with rootful Docker.
+# Ubuntu lets only programs with an AppArmor profile create user namespaces;
+# rootless Docker (rootlesskit) and many job tools (browsers' sandboxes,
+# buildah, ...) need them, as on GitHub's hosted runners. The VM is the
+# isolation boundary here.
 cat > /etc/sysctl.d/90-rootless-docker.conf <<'EOF'
 net.ipv4.ip_unprivileged_port_start=0
 net.ipv4.ping_group_range=0 2147483647
+kernel.apparmor_restrict_unprivileged_userns=0
 EOF
 # The daemon: a user service of runner, started at boot (linger).
 mkdir -p "$home/.config/systemd/user/default.target.wants"
@@ -156,6 +168,10 @@ chmod 0644 "$RUNNER_DIR/.env"
 # --- job VMs: run the runner once, nothing else ---------------------------------------
 systemctl enable actions-runner.service
 systemctl disable ssh.service ssh.socket >/dev/null 2>&1 || true
+# No background apt runs in a job VM (they hold the dpkg lock that a job's
+# apt-get waits for); the image is rebuilt with the updates instead.
+systemctl disable apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service \
+  motd-news.timer fwupd-refresh.timer man-db.timer >/dev/null 2>&1 || true
 touch /etc/cloud/cloud-init.disabled
 
 apt-get clean

@@ -1,15 +1,24 @@
 # GitHub Actions セルフホストランナー（KVM 仮想マシン・job ごとに使い捨て）
 
-任意のリポジトリ・Organization で使えるセルフホストランナーです。**job ごとに新しい仮想マシン（KVM）を起動し、job が終わったら VM もディスクも削除します。** ランナーと Docker、そして実行される job はすべてその VM の中で動きます。
+任意のリポジトリ・Organization で使えるセルフホストランナーです。**job ごとに新しい仮想マシンを起動し、job が終わったら VM もディスクも削除します。** ランナーと Docker、そして実行される job はすべてその VM の中で動きます。
+
+ワークフローでは `self-hosted` を書かず、ラベル 1 つで選べます:
+
+| `runs-on:` | VM |
+| --- | --- |
+| `ubuntu-x64` | Ubuntu 26.04 LTS（x86-64） |
+| `ubuntu-arm64` | Ubuntu 26.04 LTS（arm64） |
+
+ホストと同じアーキテクチャは KVM で動きます。違うほう（x86-64 ホストなら arm64）は QEMU のエミュレーション（TCG）で動くため、何倍も遅くなります。
 
 ```
 ホスト（Linux + Docker + /dev/kvm）
 ├─ プロジェクト REPO-runner-image（ホストに 1 つ）
-│  └─ コンテナ builder（準備済みイメージを作り、更新する。ボリューム REPO-runner_golden に書けるのはここだけ）
-└─ プロジェクト REPO-runner（スロットごと: REPO-runner-2 …）
+│  └─ コンテナ builder-x64 / builder-arm64（アーキテクチャごとの準備済みイメージを作り、更新する。ボリューム REPO-runner_golden に書けるのはここだけ）
+└─ プロジェクト REPO-runner（x64 のスロットごと: REPO-runner-2 …。arm64 は REPO-runner-arm64、REPO-runner-arm64-2 …）
    ├─ コンテナ REPO-runner-firewall-1（nftables でネットワークを隔離。インターネットだけ許可）
    └─ コンテナ REPO-runner-vm-1（QEMU だけ。非 root（uid 10001）・cap_drop ALL・/dev/kvm のみ・QEMU の seccomp。firewall とネットワークを共有）
-      ├─ /golden（読み取り専用）  準備済みイメージ（rootless Docker・runner 入り、登録情報なし）
+      ├─ /golden（読み取り専用）  準備済みイメージ（Ubuntu 26.04・rootless Docker・runner 入り、登録情報なし）
       └─ job ごと: VM 起動（golden の上に暗号化した使い捨てディスク）→ job 1 つ → 電源断 → ディスクと鍵を削除
          ├─ actions/runner（JIT ランナー: 1 job だけ受けて GitHub から自動で消える）
          └─ rootless Docker（runner ユーザーの権限で動く。job は VM の中でも root になれない）
@@ -17,10 +26,10 @@
 
 ## 必要なもの
 
-- x86_64 または arm64 の Linux ホスト
+- x86_64 または arm64 の Linux ホスト（もう一方のアーキテクチャはエミュレーションで動きます）
 - 仮想化支援（Intel VT-x / AMD-V）が有効で `/dev/kvm` があること。ホスト自身が VM の場合は入れ子の仮想化（nested virtualization）を有効にしてください
 - Docker Engine と docker compose プラグイン（rootful。rootless Docker では `/dev/kvm` を開けないことがあります）
-- 同時 job 1 つあたりの目安: CPU 2・メモリ 4 GB・ディスク 64 GB（`.env` で変更）
+- 同時 job 1 つあたりの目安: CPU 2・メモリ 4 GB・ディスク 64 GB（`.env` で変更）。エミュレーションの VM も同じ量を使い、CPU はより多く消費します
 
 確認:
 
@@ -32,24 +41,30 @@ ls -l /dev/kvm          # crw-rw---- ... /dev/kvm があれば OK
 
 ```bash
 cp .env.example .env
-nano .env               # RUNNER_URL と RUNNER_LABELS を設定
-bash setup.sh           # 起動（初回は VM イメージの準備で数分かかります）
+nano .env               # RUNNER_URL を設定
+bash setup.sh           # 起動（x64 と arm64 を 1 台ずつ。初回は VM イメージの準備に時間がかかります）
 ```
 
 `.env` の最低限:
 
 ```
 RUNNER_URL=https://github.com/OWNER/REPO     # Organization なら https://github.com/ORG
-RUNNER_LABELS=vm                             # runs-on に書くラベル（カンマ区切り）
 ```
 
-ワークフロー側:
+ワークフロー側（`.github/workflows/ci.yml` など）:
 
 ```yaml
 jobs:
   build:
-    runs-on: [self-hosted, vm]     # RUNNER_LABELS に合わせる
+    runs-on: ubuntu-x64
+  build-arm:
+    runs-on: ubuntu-arm64
+    timeout-minutes: 1440   # エミュレーションで遅いので、GitHub 側の上限（既定 360 分）も延ばす
 ```
+
+- ランナーに付けるラベルは `ubuntu-x64` か `ubuntu-arm64` の 1 つだけです（以前の `RUNNER_LABELS` は廃止。`setup.sh` が `.env` から消します）
+- 同じラベルの GitHub ホストランナーはないので、`self-hosted` を書かなくてもこのランナーに割り当てられます
+- job の `timeout-minutes`（既定 360 分）は GitHub 側の制限です。エミュレーションの job が長くかかる場合はワークフローで延ばしてください
 
 ### トークン
 
@@ -66,10 +81,13 @@ job ごとに使い捨てのランナーを GitHub に発行するため、ラ�
 ### 台数（同時に動く job 数）
 
 ```bash
-bash setup.sh --count 3     # 3 スロット = 同時に 3 job
+bash setup.sh --x64 3 --arm64 1    # x64 を 3 スロット、arm64 を 1 スロット
+bash setup.sh --arm64 0            # arm64 を使わない
 ```
 
-スロットごとに別の VM・Docker・ディスクなので、同時に動く job 同士でポート・イメージ・ボリュームは衝突しません。減らすときは余ったスロットを `docker compose -p REPO-runner-3 down -v` で消します。
+- 指定しなければ、今あるスロット数を保ちます（各アーキテクチャ最低 1）。`--count N` は `--x64 N` と同じです
+- スロットごとに別の VM・Docker・ディスクなので、同時に動く job 同士でポート・イメージ・ボリュームは衝突しません。減らすときは余ったスロットを `docker compose -p REPO-runner-3 down -v`（arm64 は `REPO-runner-arm64-2` など）で消します
+- arm64 を 0 にしたときは、残ったスロットを `docker compose -p REPO-runner-arm64 down -v` で消してください
 
 ### 名前
 
@@ -77,11 +95,11 @@ bash setup.sh --count 3     # 3 スロット = 同時に 3 job
 
 | 対象 | `RUNNER_URL=https://github.com/OWNER/My.App` の場合 |
 | --- | --- |
-| Compose プロジェクト | `my-app-runner`、2 台目以降 `my-app-runner-2` …（`setup.sh` が `.env` の `COMPOSE_PROJECT_NAME` に書きます）。イメージ作成用は `my-app-runner-image` |
+| Compose プロジェクト | x64: `my-app-runner`、2 台目以降 `my-app-runner-2` …（`setup.sh` が `.env` の `COMPOSE_PROJECT_NAME` に書きます）。arm64: `my-app-runner-arm64`、`my-app-runner-arm64-2` …。イメージ作成用は `my-app-runner-image` |
 | ボリューム（ディスク） | `my-app-runner_vm`（スロットごと。job のディスクだけ）、`my-app-runner_golden`（準備済みイメージ。全スロットで共有、`.env` の `GOLDEN_VOLUME`） |
 | コンテナ | `my-app-runner-firewall-1` / `my-app-runner-vm-1` |
 | ネットワーク | `my-app-runner_runner`（Runner 専用） |
-| ランナー・VM | `my-app-vm-1a2b3c`、2 台目以降 `my-app-vm-2-4d5e6f`（`RUNNER_NAME_PREFIX` で変更可） |
+| ランナー・VM | x64: `my-app-vm-1a2b3c`、2 台目以降 `my-app-vm-2-4d5e6f`。arm64: `my-app-vm-arm64-7a8b9c` …（`RUNNER_NAME_PREFIX` で変更可） |
 
 `RUNNER_URL` を変えて `setup.sh` を実行すると新しい名前で起動します。前の名前のスロットは残るので、表示されるコマンド（`docker compose -p 旧名 down -v`）で消してください。
 
@@ -144,10 +162,13 @@ VM 内の Docker は **rootless** で動きます。dockerd は runner ユーザ
 
 ### 準備済みイメージ（読み取り専用で共有）
 
-- 準備済みイメージは builder コンテナ（`REPO-runner-image`。ホストに 1 つ、専用の firewall 付き）だけが作り、ボリューム `REPO-runner_golden` に置きます。スロットの vm コンテナはこれを **読み取り専用** でマウントします（書き込める状態でマウントされていたら起動を拒否します）
+- 準備済みイメージは builder コンテナ（`REPO-runner-image` の `builder-x64` / `builder-arm64`。使うアーキテクチャの分だけ起動し、専用の firewall を共有）だけが作り、ボリューム `REPO-runner_golden` に置きます。スロットの vm コンテナはこれを **読み取り専用** でマウントします（書き込める状態でマウントされていたら起動を拒否します）
 - そのため、job が VM を抜け出して QEMU を乗っ取っても、次の job が起動するイメージは書き換えられません。スロットのボリューム（`/vm`）には job のディスクしか置かず、job ごとに中身を空にします
-- 更新は新しいファイル（`golden-<時刻>.qcow2`）を作ってから参照先（`current`）を切り替えます。起動中・実行中の VM は開いたイメージをそのまま使い続けます。ファイルは最新と 1 つ前だけ残します
-- イメージの作成は全スロットで 1 回だけです（以前はスロットごとに作っていました）
+- 元になるのは Ubuntu 公式の cloud image（`ubuntu-26.04-server-cloudimg-<amd64|arm64>.img`。公開されている SHA256SUMS で検証）です。イメージを作るときにすべての更新を入れ、**Ubuntu 26.04.1 LTS 以降**（26.04 の最新ポイントリリース）になっていることを確認します。そうでなければイメージを作りません
+- 更新は新しいファイル（`golden-<x64|arm64>-<時刻>.qcow2`）を作ってから参照先（`current-<x64|arm64>`）を切り替えます。起動中・実行中の VM は開いたイメージをそのまま使い続けます。ファイルは最新と 1 つ前だけ残します
+- イメージの作成はアーキテクチャごとに全スロットで 1 回だけです。エミュレーションのほうは数時間かかることがあり（時間制限なし）、その間そのスロットはイメージを待ちます
+- ジョブの VM では apt の自動更新（`apt-daily`・`unattended-upgrades` など）を止めてあります（job の `apt-get` が dpkg のロックを待たないように）。更新はイメージの作り直しで入ります
+- ユーザー名前空間の制限（Ubuntu の `kernel.apparmor_restrict_unprivileged_userns`）は GitHub のホストランナーと同じく無効にしてあります（rootless Docker やブラウザのサンドボックスが使うため。隔離の境界は VM です）
 - `docker compose down -v`（スロット）ではイメージのボリュームは消えません。消すときは `docker compose -p REPO-runner-image --profile builder down` のあと `docker volume rm REPO-runner_golden`
 - `docker compose up` を直接使わず、`bash setup.sh` で起動してください（イメージのボリュームと builder を用意します）
 
@@ -179,19 +200,21 @@ bash setup.sh
 - 既存のボリュームの所有者を qemu ユーザーに変更します
 - `.env` の `KVM_GID`・`COMPOSE_PROJECT_NAME`・`GOLDEN_VOLUME`・`RUNNER_HOST_ADDRESSES` を書き換えます。すでにある行はその場で値だけ変え（行の順番やコメントはそのまま）、ない項目は末尾の「Written by setup.sh」の下に追加します。Windows で編集した `.env` の改行（CRLF）は LF に直します
 - イメージを共有する前のバージョンからの更新では、builder が新しくイメージを作るまでスロットは待ちます。スロットのボリュームに残っている古いイメージ（`base.qcow2`・`golden.qcow2`）は vm コンテナが起動時に消します
+- Debian のイメージを使っていたバージョンからの更新では、builder が古い Debian のイメージ（`base.qcow2`・`golden-<時刻>.qcow2`・`current`）を消し、Ubuntu 26.04 で作り直します。`.env` の `RUNNER_LABELS` は使わなくなったので消します（ワークフローの `runs-on` を `ubuntu-x64` / `ubuntu-arm64` に書き換えてください）
 
 ## 運用
 
 | やりたいこと | コマンド（このディレクトリで） |
 | --- | --- |
 | ログ（VM のコンソール） | `docker compose logs -f vm`（2 台目以降は `-p REPO-runner-2`） |
-| イメージ作成のログ | `docker compose -p REPO-runner-image logs -f builder` |
+| ログ（arm64 のスロット） | `docker compose -p REPO-runner-arm64 logs -f vm` |
+| イメージ作成のログ | `docker compose -p REPO-runner-image logs -f builder-x64`（arm64 は `builder-arm64`） |
 | 停止 / 起動 | `docker compose stop` / `docker compose start`（実行中の job はキャンセルされ、VM は削除。GitHub のランナー登録は停止の直後に消えます。ホストのシャットダウンも同じ。消せずに残った登録は次の起動時に消します） |
 | 再ビルド・再起動 | `bash setup.sh` |
 | 完全に削除 | 各スロットで `docker compose down -v`、続けて `docker compose -p REPO-runner-image --profile builder down` と `docker volume rm REPO-runner_golden` |
 
 - job の流れ: JIT 設定を発行 → 使い捨てディスクで VM 起動 → job を 1 つ実行 → VM が電源を切る → ディスクを削除し、GitHub のランナー登録も消す → 次の VM
-- 準備済みイメージ（builder が作る `golden-<時刻>.qcow2`。15 分ごとに確認）は Debian の更新・rootless Docker・最新の actions/runner を入れたもので、**7 日ごと**（`VM_IMAGE_MAX_AGE_DAYS`）、**runner の新しいリリースが出たとき**、`guest/` **のスクリプトが変わったとき** に作り直します。actions/runner のアーカイブは、リリースに公開されている SHA-256（GitHub のアセットのダイジェストとリリースノート。両方あれば一致が必要）で検証し、一致しなければ展開せずイメージを作りません。バージョンは `.env` の `RUNNER_VERSION` で固定できます（既定は最新）。job はこのイメージを読むだけで、書き込みは使い捨てディスクに行きます
-- job を待っている VM も `RUNNER_MAX_HOURS`（既定 24 時間）で入れ替えます。job がそれより長い場合は値を増やしてください
-- job ごとに Docker のキャッシュも消えるため、毎回イメージの取得・ビルドを最初から行います。VM の起動に KVM で数十秒かかります
+- 準備済みイメージ（builder が作る `golden-<x64|arm64>-<時刻>.qcow2`。15 分ごとに確認）は Ubuntu 26.04 LTS の更新・rootless Docker・最新の actions/runner を入れたもので、**7 日ごと**（`VM_IMAGE_MAX_AGE_DAYS`）、**runner の新しいリリースが出たとき**、`guest/` **のスクリプトが変わったとき** に作り直します。actions/runner のアーカイブは、リリースに公開されている SHA-256（GitHub のアセットのダイジェストとリリースノート。両方あれば一致が必要）で検証し、一致しなければ展開せずイメージを作りません。バージョンは `.env` の `RUNNER_VERSION` で固定できます（既定は最新）。job はこのイメージを読むだけで、書き込みは使い捨てディスクに行きます
+- job を待っている VM も `RUNNER_MAX_HOURS`（既定 24 時間。x64・arm64 共通）で入れ替えます。job がそれより長い場合は値を増やしてください（エミュレーションの arm64 は遅いので注意）。`0` で無制限です
+- job ごとに Docker のキャッシュも消えるため、毎回イメージの取得・ビルドを最初から行います。VM の起動に KVM で数十秒、エミュレーションでは数分かかります
 - arm64 イメージのビルド（QEMU / binfmt）は VM 内で完結します。binfmt はイメージに最初から登録してあるので、`docker buildx build --platform linux/arm64` はそのまま使えます（`docker/setup-qemu-action` は不要です。rootless では binfmt を登録できず失敗することがあります）
