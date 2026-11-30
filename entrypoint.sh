@@ -1,20 +1,33 @@
 #!/bin/bash
-# Runs one fresh VM per job (container side), forever:
+# Container side of the runner VMs. Two roles (the first argument):
 #
-#   1. get a just-in-time runner config from GitHub (single use: the runner
-#      takes exactly one job and is removed from GitHub afterwards)
-#   2. boot a new VM from the prepared image with a throw-away disk
-#   3. the VM runs the job and powers off
-#   4. delete the throw-away disk and start over
+#   build   (the "builder" service, one per host) keeps the prepared image
+#           up to date in /golden: Debian updates, rootless Docker and the
+#           latest actions/runner; rebuilt weekly, for new runner releases and
+#           when guest/ changes. Only this container may write /golden.
+#   job     (the "vm" service, one per slot; the default) runs one fresh VM
+#           per job, forever:
+#             1. get a just-in-time runner config from GitHub (single use:
+#                the runner takes exactly one job and is removed afterwards)
+#             2. boot a new VM from the prepared image with a throw-away disk,
+#                encrypted with a key that exists only for this job
+#             3. the VM runs the job and powers off
+#             4. delete the throw-away disk and its key, and start over
+#           /golden is mounted read-only here: a job that broke out of its VM
+#           into QEMU still cannot change the image the next jobs start from.
 #
-# Nothing a job writes survives it. /vm only keeps images without secrets:
-#   base.qcow2      Debian cloud image (downloaded once, SHA-512 checked)
-#   golden.qcow2    prepared image: Docker + runner installed, no registration
-#   job.qcow2       the running job's disk (copy-on-write, deleted afterwards)
-# The runner config of the job lives only in /tmp (tmpfs).
+# Nothing a job writes survives it. The volumes keep no secrets:
+#   /golden/base.qcow2           Debian cloud image (downloaded once, SHA-512 checked)
+#   /golden/golden-<time>.qcow2  prepared images (the current one and the one before)
+#   /golden/current              file name of the current prepared image
+#   /vm/job.qcow2                the running job's disk (copy-on-write, LUKS
+#                                encrypted, deleted afterwards)
+# The runner config and the disk key of the job live only in /tmp (tmpfs).
 set -euo pipefail
 
+ROLE="${1:-job}"
 VM=/vm
+GOLDEN=/golden
 RUN=/tmp/run
 MONITOR="$RUN/qemu-monitor.sock"
 LOG="$RUN/console.log"
@@ -25,6 +38,11 @@ readonly API=https://api.github.com
 log() { echo "vm: $*"; }
 die() { echo "vm: $*" >&2; exit 1; }
 
+case "$ROLE" in
+  job|build) ;;
+  *) die "unknown role \"$ROLE\" (job or build)" ;;
+esac
+
 # --- settings -------------------------------------------------------------------
 RUNNER_URL="${RUNNER_URL:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
@@ -34,6 +52,7 @@ CPUS="${VM_CPUS:-2}"
 MEMORY="${VM_MEMORY:-4G}"
 DISK="${VM_DISK:-64G}"
 ACCEL="${VM_ACCEL:-kvm}"   # kvm; tcg only for testing without /dev/kvm (very slow)
+ENCRYPT="${VM_DISK_ENCRYPTION:-1}"          # 1: job disks are LUKS encrypted
 MAX_HOURS="${RUNNER_MAX_HOURS:-24}"         # a VM is stopped after this (idle or not)
 IMAGE_MAX_AGE="${VM_IMAGE_MAX_AGE_DAYS:-7}" # the prepared image is rebuilt (updates)
 PIN_RUNNER="${RUNNER_VERSION:-}"            # actions/runner version; empty = latest
@@ -59,6 +78,7 @@ RUNNER_NAME="${RUNNER_NAME:-${slug:-gha}-vm}"
 [[ "$CPUS" =~ ^[0-9]{1,3}$ ]] || die "invalid VM_CPUS"
 [[ "$MEMORY" =~ ^[0-9]+[MG]$ ]] || die "invalid VM_MEMORY (e.g. 4G)"
 [[ "$DISK" =~ ^[0-9]+G$ ]] || die "invalid VM_DISK (e.g. 64G)"
+[[ "$ENCRYPT" =~ ^[01]$ ]] || die "invalid VM_DISK_ENCRYPTION (1 or 0)"
 [[ "$MAX_HOURS" =~ ^[1-9][0-9]{0,2}$ ]] || die "invalid RUNNER_MAX_HOURS"
 [[ "$IMAGE_MAX_AGE" =~ ^[1-9][0-9]{0,2}$ ]] || die "invalid VM_IMAGE_MAX_AGE_DAYS"
 [[ "$PIN_RUNNER" =~ ^([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})?$ ]] || die "invalid RUNNER_VERSION (e.g. 2.338.2)"
@@ -90,7 +110,14 @@ fi
 # runner config are readable by this user only.
 [ "$(id -u)" != 0 ] || die "must not run as root (the image runs as the qemu user; remove any user: override)"
 umask 077
-[ -w "$VM" ] || die "$VM is not writable by uid $(id -u); run setup.sh (it fixes the volume's ownership)"
+if [ "$ROLE" = build ]; then
+  [ -w "$GOLDEN" ] || die "$GOLDEN is not writable by uid $(id -u); run setup.sh (it creates the image volume)"
+else
+  [ -w "$VM" ] || die "$VM is not writable by uid $(id -u); run setup.sh (it fixes the volume's ownership)"
+  [ -r "$GOLDEN" ] && [ -x "$GOLDEN" ] || die "$GOLDEN is not accessible by uid $(id -u); run setup.sh"
+  # Read-only for the job VMs, or a VM escape could alter the next jobs' image.
+  [ ! -w "$GOLDEN" ] || die "$GOLDEN must be mounted read-only in the vm container (docker-compose.yml: golden:/golden:ro)"
+fi
 mkdir -p "$RUN"
 chmod 700 "$RUN"
 
@@ -115,10 +142,11 @@ runner_group_id() {
   api GET "$scope/actions/runner-groups?per_page=100" \
     | jq -er --arg n "$RUNNER_GROUP" '[.runner_groups[] | select(.name == $n) | .id][0] // empty'
 }
-group_id="$(runner_group_id)" || die "runner group \"$RUNNER_GROUP\" not found (or no permission)"
-
-labels_json="$(jq -nc --arg l "self-hosted,Linux,$arch_label,$RUNNER_LABELS" \
-  '$l | split(",") | map(select(. != "")) | unique')"
+if [ "$ROLE" = job ]; then
+  group_id="$(runner_group_id)" || die "runner group \"$RUNNER_GROUP\" not found (or no permission)"
+  labels_json="$(jq -nc --arg l "self-hosted,Linux,$arch_label,$RUNNER_LABELS" \
+    '$l | split(",") | map(select(. != "")) | unique')"
+fi
 
 # --- signals: shut the VM down cleanly -----------------------------------------------
 stopping=false
@@ -145,11 +173,17 @@ egress_filtered() {
   socat -T2 -u ABSTRACT-CONNECT:gha-runner-egress-filter - 2>/dev/null | grep -q ok
 }
 
-# Boots a VM and waits until it is off. $1 disk, $2 data ISO, $3 time limit (s)
-# The VM is named $vm_name (QEMU process name).
+# Boots a VM and waits until it is off. $1 disk, $2 data ISO, $3 time limit (s),
+# $4 key file of an encrypted disk (optional). The VM is named $vm_name (QEMU
+# process name).
 vm_name="$RUNNER_NAME"
 run_vm() {
   local deadline=$((SECONDS + $3)) hard="" status=0
+  local drive="file=$1,if=virtio,format=qcow2,discard=unmap" secret=()
+  if [ -n "${4:-}" ]; then
+    secret=(-object "secret,id=diskkey,file=$4")
+    drive+=",encrypt.key-secret=diskkey"
+  fi
   # No VM without the egress filter (firewall container, same namespace).
   until egress_filtered; do
     $stopping && return 1
@@ -164,7 +198,8 @@ run_vm() {
   "${qemu[@]}" -name "$vm_name" -nodefaults \
     -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
     -smp "$CPUS" -m "$MEMORY" \
-    -drive "file=$1,if=virtio,format=qcow2,discard=unmap" \
+    "${secret[@]}" \
+    -drive "$drive" \
     -drive "file=$2,if=virtio,format=raw,media=cdrom,readonly=on" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,romfile= \
     -device virtio-rng-pci \
@@ -190,115 +225,175 @@ run_vm() {
 : > "$LOG"
 tail -n 0 -F "$LOG" 2>/dev/null &
 
-# --- base image --------------------------------------------------------------------
-IMAGE_URL="${VM_IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-${img_arch}.qcow2}"
-if [ ! -s "$VM/base.qcow2" ]; then
-  log "downloading $IMAGE_URL"
-  sums="$(curl -fsSL "${IMAGE_URL%/*}/SHA512SUMS")"
-  want="$(awk -v f="${IMAGE_URL##*/}" '$2 == f || $2 == "*" f {print $1}' <<<"$sums")"
-  [ -n "$want" ] || die "no SHA-512 for ${IMAGE_URL##*/} in SHA512SUMS"
-  curl -fL --retry 3 -o "$VM/base.qcow2.part" "$IMAGE_URL"
-  echo "$want  $VM/base.qcow2.part" | sha512sum -c --quiet - || { rm -f "$VM/base.qcow2.part"; die "checksum mismatch"; }
-  mv "$VM/base.qcow2.part" "$VM/base.qcow2"
-fi
-# Left over from an interrupted job, or from the older persistent layout.
-rm -f "$VM/job.qcow2" "$VM/golden.new.qcow2" "$VM/disk.qcow2" "$VM/seed.iso" \
-  "$VM/registered" "$VM/instance-id" "$VM/console.log"
-
-# --- prepared image (Docker + runner, rebuilt weekly and for new runner releases) ---
-# Prints "<version> <sha256>" of the actions/runner release (RUNNER_VERSION, or
-# the latest). The SHA-256 of the archive comes from GitHub's asset digest and
-# from the release notes; when both are there they must agree. The image build
-# verifies the downloaded archive against it and stops on a mismatch.
-runner_release() {
-  local path=repos/actions/runner/releases/latest json ver asset asset_sha body_sha s
-  [ -z "$PIN_RUNNER" ] || path="repos/actions/runner/releases/tags/v$PIN_RUNNER"
-  json="$(api GET "$path" 2>/dev/null)" || return 1
-  ver="$(jq -er '.tag_name | ltrimstr("v")' <<<"$json")" || return 1
-  [[ "$ver" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || { log "unexpected actions/runner release tag: $ver"; return 1; }
-  asset="actions-runner-linux-$runner_arch-$ver.tar.gz"
-  asset_sha="$(jq -r --arg n "$asset" \
-    'first(.assets[] | select(.name == $n) | .digest // empty | ltrimstr("sha256:")) // empty' <<<"$json")"
-  body_sha="$(jq -r --arg a "linux-$runner_arch" \
-    '.body // "" | [scan("<!-- BEGIN SHA \($a) -->([0-9a-f]{64})<!-- END SHA \($a) -->")] | .[0][0] // empty' <<<"$json")"
-  for s in "$asset_sha" "$body_sha"; do
-    [ -z "$s" ] || [[ "$s" =~ ^[0-9a-f]{64}$ ]] || { log "malformed SHA-256 for $asset; not using it"; return 1; }
-  done
-  if [ -n "$asset_sha" ] && [ -n "$body_sha" ] && [ "$asset_sha" != "$body_sha" ]; then
-    log "SHA-256 of $asset differs between the asset digest and the release notes; not using it"
-    return 1
-  fi
-  s="${asset_sha:-$body_sha}"
-  [ -n "$s" ] || { log "no SHA-256 for $asset in the release; not using it"; return 1; }
-  echo "$ver $s"
-}
-
+# --- prepared image (shared, read-only for the job VMs) ------------------------------
 # The guest scripts the image was built with; a change (e.g. an update of this
 # repository) rebuilds the image.
 guest_hash="$(cat "$GUEST"/* | sha256sum | cut -c1-16)"
 
-golden_current() { # $1 wanted runner version ("" = unknown, keep the image)
-  [ -s "$VM/golden.qcow2" ] && [ -s "$VM/golden.built" ] || return 1
-  [ "$(cat "$VM/golden.guest" 2>/dev/null)" = "$guest_hash" ] || return 1
-  [ -z "$1" ] || [ "$(cat "$VM/golden.version" 2>/dev/null)" = "$1" ] || return 1
-  [ $(( $(date +%s) - $(cat "$VM/golden.built") )) -lt $((IMAGE_MAX_AGE * 86400)) ]
+current_golden() { # prints the path of the current prepared image
+  local f
+  f="$(cat "$GOLDEN/current" 2>/dev/null)" || return 1
+  [[ "$f" =~ ^golden-[0-9]{1,12}\.qcow2$ ]] || return 1
+  [ -s "$GOLDEN/$f" ] && [ -s "$GOLDEN/${f%.qcow2}.info" ] || return 1
+  echo "$GOLDEN/$f"
+}
+golden_info() { # $1 image path, $2 key (version, guest, built)
+  sed -n "s/^$2=//p" "${1%.qcow2}.info" 2>/dev/null | head -n1
+}
+golden_age_days() { # $1 image path
+  local built
+  built="$(golden_info "$1" built)"
+  [[ "$built" =~ ^[0-9]{1,12}$ ]] || { echo 99999; return; }
+  echo $(( ($(date +%s) - built) / 86400 ))
 }
 
-build_golden() { # $1 runner version, $2 SHA-256 of its archive
-  local dir
-  log "preparing the VM image (Debian updates, rootless Docker, actions/runner $1); this takes a few minutes"
-  qemu-img create -q -f qcow2 -F qcow2 -b "$VM/base.qcow2" "$VM/golden.new.qcow2" "$DISK"
-  dir="$(mktemp -d -p "$RUN")"
-  {
-    echo "instance-id: image-$(date +%s)"
-    echo "local-hostname: runner"
-  } > "$dir/meta-data"
-  {
-    echo "#cloud-config"
-    echo "users:"
-    echo "  - name: runner"
-    echo "    shell: /bin/bash"
-    echo "    lock_passwd: true"
-    echo "ssh_pwauth: false"
-    echo "write_files:"
-    for f in runner-setup:/usr/local/sbin/runner-setup:0755 \
-             runner-job:/usr/local/sbin/runner-job:0755 \
-             actions-runner.service:/etc/systemd/system/actions-runner.service:0644; do
-      IFS=: read -r src dst mode <<<"$f"
-      echo "  - path: $dst"
-      echo "    permissions: '$mode'"
-      echo "    encoding: b64"
-      echo "    content: $(base64 -w0 "$GUEST/$src")"
-    done
-    echo "runcmd:"
-    echo "  - [sh, -c, '/usr/local/sbin/runner-setup; systemctl poweroff']"
-  } > "$dir/user-data"
-  {
-    echo "RUNNER_VERSION='$1'"
-    echo "RUNNER_SHA256='$2'"
-  } > "$dir/runner.env"
-  genisoimage -quiet -output "$RUN/seed.iso" -volid cidata -joliet -rock \
-    "$dir/user-data" "$dir/meta-data" "$dir/runner.env"
-  rm -rf "$dir"
-
-  vm_name="$RUNNER_NAME-image"
-  run_vm "$VM/golden.new.qcow2" "$RUN/seed.iso" 7200 || true
-  rm -f "$RUN/seed.iso"
-  if ! $stopping && grep -q 'runner-setup: ready' "$LOG"; then
-    mv "$VM/golden.new.qcow2" "$VM/golden.qcow2"
-    echo "$1" > "$VM/golden.version"
-    echo "$guest_hash" > "$VM/golden.guest"
-    date +%s > "$VM/golden.built"
-    log "VM image ready"
-    return 0
+# ==== role: build ======================================================================
+if [ "$ROLE" = build ]; then
+  # --- base image ---
+  IMAGE_URL="${VM_IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-${img_arch}.qcow2}"
+  # Left over from an interrupted build.
+  rm -f "$GOLDEN"/*.part "$GOLDEN/current.new"
+  if [ ! -s "$GOLDEN/base.qcow2" ]; then
+    log "downloading $IMAGE_URL"
+    sums="$(curl -fsSL "${IMAGE_URL%/*}/SHA512SUMS")"
+    want="$(awk -v f="${IMAGE_URL##*/}" '$2 == f || $2 == "*" f {print $1}' <<<"$sums")"
+    [ -n "$want" ] || die "no SHA-512 for ${IMAGE_URL##*/} in SHA512SUMS"
+    curl -fL --retry 3 -o "$GOLDEN/base.qcow2.part" "$IMAGE_URL"
+    echo "$want  $GOLDEN/base.qcow2.part" | sha512sum -c --quiet - || { rm -f "$GOLDEN/base.qcow2.part"; die "checksum mismatch"; }
+    mv "$GOLDEN/base.qcow2.part" "$GOLDEN/base.qcow2"
   fi
-  rm -f "$VM/golden.new.qcow2"
-  return 1
-}
 
-# --- one job ------------------------------------------------------------------------------
-run_job() {
-  local name body resp runner_id dir started
+  # Prints "<version> <sha256>" of the actions/runner release (RUNNER_VERSION,
+  # or the latest). The SHA-256 of the archive comes from GitHub's asset digest
+  # and from the release notes; when both are there they must agree. The image
+  # build verifies the downloaded archive against it and stops on a mismatch.
+  runner_release() {
+    local path=repos/actions/runner/releases/latest json ver asset asset_sha body_sha s
+    [ -z "$PIN_RUNNER" ] || path="repos/actions/runner/releases/tags/v$PIN_RUNNER"
+    json="$(api GET "$path" 2>/dev/null)" || return 1
+    ver="$(jq -er '.tag_name | ltrimstr("v")' <<<"$json")" || return 1
+    [[ "$ver" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || { log "unexpected actions/runner release tag: $ver"; return 1; }
+    asset="actions-runner-linux-$runner_arch-$ver.tar.gz"
+    asset_sha="$(jq -r --arg n "$asset" \
+      'first(.assets[] | select(.name == $n) | .digest // empty | ltrimstr("sha256:")) // empty' <<<"$json")"
+    body_sha="$(jq -r --arg a "linux-$runner_arch" \
+      '.body // "" | [scan("<!-- BEGIN SHA \($a) -->([0-9a-f]{64})<!-- END SHA \($a) -->")] | .[0][0] // empty' <<<"$json")"
+    for s in "$asset_sha" "$body_sha"; do
+      [ -z "$s" ] || [[ "$s" =~ ^[0-9a-f]{64}$ ]] || { log "malformed SHA-256 for $asset; not using it"; return 1; }
+    done
+    if [ -n "$asset_sha" ] && [ -n "$body_sha" ] && [ "$asset_sha" != "$body_sha" ]; then
+      log "SHA-256 of $asset differs between the asset digest and the release notes; not using it"
+      return 1
+    fi
+    s="${asset_sha:-$body_sha}"
+    [ -n "$s" ] || { log "no SHA-256 for $asset in the release; not using it"; return 1; }
+    echo "$ver $s"
+  }
+
+  golden_current() { # $1 wanted runner version ("" = unknown, keep the image)
+    local g
+    g="$(current_golden)" || return 1
+    [ "$(golden_info "$g" guest)" = "$guest_hash" ] || return 1
+    [ -z "$1" ] || [ "$(golden_info "$g" version)" = "$1" ] || return 1
+    [ "$(golden_age_days "$g")" -lt "$IMAGE_MAX_AGE" ]
+  }
+
+  build_golden() { # $1 runner version, $2 SHA-256 of its archive
+    local dir name prev f
+    name="golden-$(date +%s).qcow2"
+    log "preparing the VM image (Debian updates, rootless Docker, actions/runner $1); this takes a few minutes"
+    # The backing file is referenced as /golden/base.qcow2: the vm containers
+    # mount the volume at the same path.
+    qemu-img create -q -f qcow2 -F qcow2 -b "$GOLDEN/base.qcow2" "$GOLDEN/$name.part" "$DISK" \
+      || { log "could not create $GOLDEN/$name.part"; return 1; }
+    dir="$(mktemp -d -p "$RUN")"
+    {
+      echo "instance-id: image-$(date +%s)"
+      echo "local-hostname: runner"
+    } > "$dir/meta-data"
+    {
+      echo "#cloud-config"
+      echo "users:"
+      echo "  - name: runner"
+      echo "    shell: /bin/bash"
+      echo "    lock_passwd: true"
+      echo "ssh_pwauth: false"
+      echo "write_files:"
+      for f in runner-setup:/usr/local/sbin/runner-setup:0755 \
+               runner-job:/usr/local/sbin/runner-job:0755 \
+               actions-runner.service:/etc/systemd/system/actions-runner.service:0644; do
+        IFS=: read -r src dst mode <<<"$f"
+        echo "  - path: $dst"
+        echo "    permissions: '$mode'"
+        echo "    encoding: b64"
+        echo "    content: $(base64 -w0 "$GUEST/$src")"
+      done
+      echo "runcmd:"
+      echo "  - [sh, -c, '/usr/local/sbin/runner-setup; systemctl poweroff']"
+    } > "$dir/user-data"
+    {
+      echo "RUNNER_VERSION='$1'"
+      echo "RUNNER_SHA256='$2'"
+    } > "$dir/runner.env"
+    genisoimage -quiet -output "$RUN/seed.iso" -volid cidata -joliet -rock \
+      "$dir/user-data" "$dir/meta-data" "$dir/runner.env"
+    rm -rf "$dir"
+
+    vm_name="$RUNNER_NAME-image"
+    run_vm "$GOLDEN/$name.part" "$RUN/seed.iso" 7200 || true
+    rm -f "$RUN/seed.iso"
+    if $stopping || ! grep -q 'runner-setup: ready' "$LOG"; then
+      rm -f "$GOLDEN/$name.part"
+      return 1
+    fi
+    # New file, then the pointer (atomic rename): a job VM that is starting or
+    # running keeps the image it opened.
+    printf 'version=%s\nguest=%s\nbuilt=%s\n' "$1" "$guest_hash" "$(date +%s)" > "$GOLDEN/${name%.qcow2}.info"
+    mv "$GOLDEN/$name.part" "$GOLDEN/$name"
+    prev="$(cat "$GOLDEN/current" 2>/dev/null || true)"
+    echo "$name" > "$GOLDEN/current.new"
+    mv -f "$GOLDEN/current.new" "$GOLDEN/current"
+    # Older images go; the previous one stays for a VM that read the pointer
+    # just before the switch (running VMs keep theirs open, also when deleted).
+    for f in "$GOLDEN"/golden-*.qcow2; do
+      [ -e "$f" ] || continue
+      case "${f##*/}" in "$name"|"$prev") continue ;; esac
+      rm -f "$f" "${f%.qcow2}.info"
+    done
+    log "VM image ready ($name)"
+  }
+
+  while ! $stopping; do
+    release="$(runner_release || true)"
+    version="${release%% *}" sha="${release#* }"
+    # A pinned version must match even when GitHub cannot be asked.
+    if ! golden_current "${version:-$PIN_RUNNER}"; then
+      if [ -z "$version" ]; then
+        log "cannot look up (or verify) the actions/runner release${PIN_RUNNER:+ $PIN_RUNNER}; retrying in 60 s"
+        pause 60
+        continue
+      fi
+      if ! build_golden "$version" "$sha"; then
+        $stopping && break
+        log "preparing the VM image failed (see the console above); retrying in 10 min"
+        pause 600
+        continue
+      fi
+    fi
+    pause 900 # checked every 15 minutes
+  done
+  log "stopped"
+  exit 0
+fi
+
+# ==== role: job =========================================================================
+# /vm holds only the running job's disk: anything else (an interrupted job, the
+# per-slot images of older versions, files a VM escape could have left) goes.
+clean_vm_dir() { find "$VM" -mindepth 1 -delete 2>/dev/null || true; }
+clean_vm_dir
+
+run_job() { # $1 prepared image
+  local name body resp runner_id dir started key=""
   name="$RUNNER_NAME-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
   body="$(jq -nc --arg name "$name" --argjson gid "$group_id" --argjson labels "$labels_json" \
     '{name: $name, runner_group_id: $gid, labels: $labels, work_folder: "_work"}')"
@@ -315,13 +410,32 @@ run_job() {
   genisoimage -quiet -output "$RUN/job.iso" -volid JOBDATA -joliet -rock "$dir/jitconfig"
   rm -rf "$dir"
 
-  qemu-img create -q -f qcow2 -F qcow2 -b "$VM/golden.qcow2" "$VM/job.qcow2"
-  log "runner $name: VM started ($CPUS CPU, $MEMORY memory)"
+  clean_vm_dir
+  if [ "$ENCRYPT" = 1 ]; then
+    # Random 256-bit key for this job only, in tmpfs; it is deleted with the
+    # disk, so what the job wrote cannot be read back from the host's storage
+    # (also not from blocks the deletion leaves on the drive). The key is
+    # random, so the LUKS key derivation needs no stretching (iter-time in ms).
+    key="$RUN/job.key"
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$key"
+    qemu-img create -q --object "secret,id=diskkey,file=$key" -f qcow2 \
+      -o "encrypt.format=luks,encrypt.key-secret=diskkey,encrypt.iter-time=10" \
+      -b "$1" -F qcow2 "$VM/job.qcow2" || key="" # failure: see below
+  else
+    qemu-img create -q -f qcow2 -F qcow2 -b "$1" "$VM/job.qcow2" || true
+  fi
+  if [ ! -s "$VM/job.qcow2" ] || { [ "$ENCRYPT" = 1 ] && [ -z "$key" ]; }; then
+    log "could not create the job disk"
+    rm -f "$VM/job.qcow2" "$RUN/job.iso" "$RUN/job.key"
+    api DELETE "$scope/actions/runners/$runner_id" >/dev/null 2>&1 || true
+    return 1
+  fi
+  log "runner $name: VM started ($CPUS CPU, $MEMORY memory${key:+, encrypted disk})"
   started=$SECONDS
   vm_name="$name"
-  run_vm "$VM/job.qcow2" "$RUN/job.iso" $((MAX_HOURS * 3600)) || true
+  run_vm "$VM/job.qcow2" "$RUN/job.iso" $((MAX_HOURS * 3600)) "$key" || true
 
-  rm -f "$VM/job.qcow2" "$RUN/job.iso"
+  rm -f "$VM/job.qcow2" "$RUN/job.iso" "$RUN/job.key"
   # Normally GitHub already removed it after the job; this covers a VM that
   # stopped before taking one.
   api DELETE "$scope/actions/runners/$runner_id" >/dev/null 2>&1 || true
@@ -329,25 +443,19 @@ run_job() {
   [ $((SECONDS - started)) -ge 90 ]
 }
 
+waited=0
 while ! $stopping; do
-  release="$(runner_release || true)"
-  version="${release%% *}" sha="${release#* }"
-  # A pinned version must match even when GitHub cannot be asked.
-  if ! golden_current "${version:-$PIN_RUNNER}"; then
-    if [ -z "$version" ]; then
-      log "cannot look up (or verify) the actions/runner release${PIN_RUNNER:+ $PIN_RUNNER}; retrying in 60 s"
-      pause 60
-      continue
-    fi
-    if ! build_golden "$version" "$sha"; then
-      $stopping && break
-      log "preparing the VM image failed (see the console above); retrying in 10 min"
-      pause 600
-      continue
-    fi
+  if ! golden="$(current_golden)"; then
+    [ $((waited % 60)) -ne 0 ] || log "waiting for the prepared VM image (built by the builder container)"
+    waited=$((waited + 5))
+    pause 5
+    continue
   fi
-  $stopping && break
-  if ! run_job && ! $stopping; then
+  waited=0
+  age="$(golden_age_days "$golden")"
+  [ "$age" -lt $((IMAGE_MAX_AGE * 2)) ] \
+    || log "WARNING: the prepared VM image is $age days old; is the builder container running?"
+  if ! run_job "$golden" && ! $stopping; then
     log "the VM stopped early; next try in 60 s"
     pause 60
   fi

@@ -10,6 +10,8 @@
 # organization) of RUNNER_URL: <repo>-runner, <repo>-runner-2, ... Its volume
 # (<repo>-runner_vm) and containers carry that name; the runners and
 # VMs are named <repo>-vm-<random>, <repo>-vm-2-<random>, ...
+# The prepared VM image is built once for all slots by <repo>-runner-image
+# (volume <repo>-runner_golden, read-only in the slots).
 #
 # Token (GITHUB_TOKEN in .env), first found wins: GITHUB_TOKEN (environment
 # or .env), GITHUB_PAT, or the GitHub CLI (`gh auth token`). Fine-grained
@@ -29,7 +31,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --count) count="${2:-}"; shift 2 ;;
     --count=*) count="${1#--count=}"; shift ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) url="$1"; shift ;;
   esac
 done
@@ -41,13 +43,32 @@ command -v curl >/dev/null || die "curl is not installed"
 
 [ -f .env ] || cp .env.example .env
 chmod 600 .env
+# Edited or copied on Windows: CRLF would end up in every value.
+sed -i 's/\r$//' .env
 
 env_get() { sed -n "s/^$1=//p" .env | tail -n1; }
-env_set() { # KEY VALUE (VALUE without newlines)
+# KEY VALUE (VALUE without newlines): an existing line is changed where it is
+# (the layout and comments of .env stay as they are; duplicates go), as is a
+# commented-out example line ("# KEY=..."); a new key is added at the end,
+# below a "written by setup.sh" heading.
+env_section="# --- Written by setup.sh (kept up to date; no need to edit) ---"
+env_set() {
   local tmp
   tmp="$(mktemp)"
-  grep -v "^$1=" .env > "$tmp" || true
-  printf '%s=%s\n' "$1" "$2" >> "$tmp"
+  if grep -q "^$1=" .env; then
+    K="$1" V="$2" awk '
+      index($0, ENVIRON["K"] "=") == 1 { if (!done) print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next }
+      { print }' .env > "$tmp"
+  elif grep -q "^# $1=" .env; then
+    K="$1" V="$2" awk '
+      !done && index($0, "# " ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next }
+      { print }' .env > "$tmp"
+  else
+    cat .env > "$tmp"
+    [ -z "$(tail -c1 "$tmp")" ] || echo >> "$tmp" # last line without newline
+    grep -qxF "$env_section" "$tmp" || printf '\n%s\n' "$env_section" >> "$tmp"
+    printf '%s=%s\n' "$1" "$2" >> "$tmp"
+  fi
   cat "$tmp" > .env
   rm -f "$tmp"
 }
@@ -96,6 +117,10 @@ old_project="${old_project:-gha-runner}" # name before it came from RUNNER_URL
 base_project="$slug-runner"
 # Also read by plain `docker compose ...` in this directory (first slot).
 env_set COMPOSE_PROJECT_NAME "$base_project"
+# The prepared images: one volume for all slots, written only by the builder.
+builder_project="$base_project-image"
+golden_volume="${base_project}_golden"
+env_set GOLDEN_VOLUME "$golden_volume"
 
 # --- token ---------------------------------------------------------------------------------
 token="${GITHUB_TOKEN:-$(env_get GITHUB_TOKEN)}"
@@ -171,10 +196,24 @@ if [ "$old_project" != "$base_project" ]; then
     n=$((n + 1))
     old="$old_project-$n"
   done
+  docker compose -p "$old_project-image" --profile builder down --remove-orphans >/dev/null 2>&1 || true
 fi
 
 image="$(docker compose config --images 2>/dev/null | head -n1)"
 image="${image:-gha-runner-vm:latest}"
+
+# The image volume: created here (external in docker-compose.yml, so `down -v`
+# of a slot keeps it), owned by the qemu user. The builder keeps it up to date.
+docker volume inspect "$golden_volume" >/dev/null 2>&1 \
+  || docker volume create "$golden_volume" >/dev/null \
+  || die "could not create the volume $golden_volume"
+docker run --rm --user 0:0 --network none --entrypoint sh -v "$golden_volume:/golden" "$image" \
+  -c 'chown -R 10001:10001 /golden && chmod 0700 /golden' \
+  || die "could not hand the volume $golden_volume over to the qemu user"
+docker compose -p "$builder_project" --profile builder down --remove-orphans >/dev/null 2>&1 || true
+RUNNER_NAME="$prefix" docker compose -p "$builder_project" --profile builder up -d firewall builder
+echo "setup: $builder_project prepares the VM image for all slots"
+
 for i in $(seq 1 "$count"); do
   project="$(project_of "$i")"
   # Recreated (volumes kept), so changed network options take effect.
@@ -190,6 +229,8 @@ for i in $(seq 1 "$count"); do
 done
 echo "setup: started; the first start prepares the VM image (Docker, runner) and takes several minutes"
 
+fatal='^vm: .*(missing|invalid|must be|must not|mismatch|not accessible|not writable|not found)'
+builder_ok=true
 failed=()
 for i in $(seq 1 "$count"); do
   project="$(project_of "$i")"
@@ -200,14 +241,27 @@ for i in $(seq 1 "$count"); do
       ok=true
       break
     fi
-    if grep -qE 'runner-setup: failed|GitHub refused|^vm: .*(missing|invalid|must be|must not|mismatch|not accessible|not writable|not found)' <<<"$logs" \
+    if grep -qE "GitHub refused|$fatal" <<<"$logs" \
       || [ -z "$(docker compose -p "$project" ps -q vm 2>/dev/null)" ]; then
+      break
+    fi
+    # The slots wait for the first image; stop waiting when its build failed.
+    blogs="$(docker compose -p "$builder_project" logs builder 2>/dev/null || true)"
+    if grep -qE "runner-setup: failed|preparing the VM image failed|$fatal" <<<"$blogs" \
+      || [ -z "$(docker compose -p "$builder_project" ps -q builder 2>/dev/null)" ]; then
+      if $builder_ok; then
+        docker compose -p "$builder_project" logs --tail 40 builder >&2 || true
+        builder_ok=false
+      fi
       break
     fi
     sleep 2
   done
   if $ok; then
     echo "setup: $project is waiting for jobs"
+  elif ! $builder_ok; then
+    # Kept running: it starts as soon as a later build attempt succeeds.
+    echo "setup: $project waits for the VM image"
   else
     docker compose -p "$project" logs --tail 40 vm >&2 || true
     docker compose -p "$project" stop >/dev/null 2>&1 || true
@@ -228,7 +282,11 @@ if [ "$old_project" != "$base_project" ]; then
     n=$((n + 1))
     old="$old_project-$n"
   done
+  if docker volume inspect "${old_project}_golden" >/dev/null 2>&1; then
+    echo "setup: remove the image volume of the previous name with: docker volume rm ${old_project}_golden"
+  fi
 fi
 
+$builder_ok || die "preparing the VM image failed in $builder_project (see the log above; it retries every 10 min)"
 [ ${#failed[@]} -eq 0 ] || die "did not come up: ${failed[*]} (see the log above)"
 echo "setup: done. Every job runs in a new VM that is deleted afterwards."

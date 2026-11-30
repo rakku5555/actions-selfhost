@@ -4,12 +4,15 @@
 
 ```
 ホスト（Linux + Docker + /dev/kvm）
-├─ コンテナ REPO-runner-firewall-1（nftables でネットワークを隔離。インターネットだけ許可）
-└─ コンテナ REPO-runner-vm-1（QEMU だけ。非 root（uid 10001）・cap_drop ALL・/dev/kvm のみ・QEMU の seccomp。firewall とネットワークを共有）
-   ├─ golden.qcow2   準備済みイメージ（rootless Docker・runner 入り、登録情報なし）
-   └─ job ごと: VM 起動（golden の上に使い捨てディスク）→ job 1 つ → 電源断 → ディスク削除
-      ├─ actions/runner（JIT ランナー: 1 job だけ受けて GitHub から自動で消える）
-      └─ rootless Docker（runner ユーザーの権限で動く。job は VM の中でも root になれない）
+├─ プロジェクト REPO-runner-image（ホストに 1 つ）
+│  └─ コンテナ builder（準備済みイメージを作り、更新する。ボリューム REPO-runner_golden に書けるのはここだけ）
+└─ プロジェクト REPO-runner（スロットごと: REPO-runner-2 …）
+   ├─ コンテナ REPO-runner-firewall-1（nftables でネットワークを隔離。インターネットだけ許可）
+   └─ コンテナ REPO-runner-vm-1（QEMU だけ。非 root（uid 10001）・cap_drop ALL・/dev/kvm のみ・QEMU の seccomp。firewall とネットワークを共有）
+      ├─ /golden（読み取り専用）  準備済みイメージ（rootless Docker・runner 入り、登録情報なし）
+      └─ job ごと: VM 起動（golden の上に暗号化した使い捨てディスク）→ job 1 つ → 電源断 → ディスクと鍵を削除
+         ├─ actions/runner（JIT ランナー: 1 job だけ受けて GitHub から自動で消える）
+         └─ rootless Docker（runner ユーザーの権限で動く。job は VM の中でも root になれない）
 ```
 
 ## 必要なもの
@@ -74,8 +77,8 @@ bash setup.sh --count 3     # 3 スロット = 同時に 3 job
 
 | 対象 | `RUNNER_URL=https://github.com/OWNER/My.App` の場合 |
 | --- | --- |
-| Compose プロジェクト | `my-app-runner`、2 台目以降 `my-app-runner-2` …（`setup.sh` が `.env` の `COMPOSE_PROJECT_NAME` に書きます） |
-| ボリューム（ディスク） | `my-app-runner_vm` |
+| Compose プロジェクト | `my-app-runner`、2 台目以降 `my-app-runner-2` …（`setup.sh` が `.env` の `COMPOSE_PROJECT_NAME` に書きます）。イメージ作成用は `my-app-runner-image` |
+| ボリューム（ディスク） | `my-app-runner_vm`（スロットごと。job のディスクだけ）、`my-app-runner_golden`（準備済みイメージ。全スロットで共有、`.env` の `GOLDEN_VOLUME`） |
 | コンテナ | `my-app-runner-firewall-1` / `my-app-runner-vm-1` |
 | ネットワーク | `my-app-runner_runner`（Runner 専用） |
 | ランナー・VM | `my-app-vm-1a2b3c`、2 台目以降 `my-app-vm-2-4d5e6f`（`RUNNER_NAME_PREFIX` で変更可） |
@@ -139,11 +142,27 @@ VM 内の Docker は **rootless** で動きます。dockerd は runner ユーザ
 - イメージの準備中に rootless Docker が動くことを確認し、動かなければイメージを作りません
 - Docker の apt リポジトリの署名鍵は、公表されているフィンガープリント（`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88`）と一致し、ほかの鍵が混ざっていないときだけ使います
 
+### 準備済みイメージ（読み取り専用で共有）
+
+- 準備済みイメージは builder コンテナ（`REPO-runner-image`。ホストに 1 つ、専用の firewall 付き）だけが作り、ボリューム `REPO-runner_golden` に置きます。スロットの vm コンテナはこれを **読み取り専用** でマウントします（書き込める状態でマウントされていたら起動を拒否します）
+- そのため、job が VM を抜け出して QEMU を乗っ取っても、次の job が起動するイメージは書き換えられません。スロットのボリューム（`/vm`）には job のディスクしか置かず、job ごとに中身を空にします
+- 更新は新しいファイル（`golden-<時刻>.qcow2`）を作ってから参照先（`current`）を切り替えます。起動中・実行中の VM は開いたイメージをそのまま使い続けます。ファイルは最新と 1 つ前だけ残します
+- イメージの作成は全スロットで 1 回だけです（以前はスロットごとに作っていました）
+- `docker compose down -v`（スロット）ではイメージのボリュームは消えません。消すときは `docker compose -p REPO-runner-image --profile builder down` のあと `docker volume rm REPO-runner_golden`
+- `docker compose up` を直接使わず、`bash setup.sh` で起動してください（イメージのボリュームと builder を用意します）
+
+### job ディスクの暗号化
+
+- job のディスク（`job.qcow2`）は QEMU の qcow2 LUKS で暗号化します。鍵はその job のためにランダムに作る 256 ビットで、tmpfs（メモリ）にだけ置き、job が終わったらディスクと一緒に削除します
+- 削除した後にホストのストレージ（SSD に残るブロックを含む）から job が書いた内容を読み出すことはできません。ディスクの盗難・廃棄にも有効です。稼働中のホストを乗っ取られた場合（鍵がメモリにある間）は防げません
+- 暗号化は QEMU が行うため、ディスク I/O が少し遅くなります。`.env` の `VM_DISK_ENCRYPTION=0` で無効にできます
+- 準備済みイメージには秘密情報がないので暗号化しません
+
 ### QEMU の権限
 
 - QEMU は vm コンテナの中でも root ではなく、専用ユーザー `qemu`（uid 10001）で動きます。root で起動された場合は起動を拒否します
 - `/dev/kvm` はホストの kvm グループ経由で開きます（`setup.sh` が `/dev/kvm` のグループを調べ、`.env` の `KVM_GID` に書きます）
-- ディスク（`/vm`）・QEMU のモニタ・job の設定は qemu ユーザーだけが読み書きできます（`umask 077`、`/vm` は 0700）
+- ディスク（`/vm`・`/golden`）・QEMU のモニタ・job の設定と鍵は qemu ユーザーだけが読み書きできます（`umask 077`、ボリュームは 0700）
 - QEMU 自身の seccomp サンドボックス（`-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`）でプロセス起動・権限変更などのシステムコールを禁止し、`-nodefaults` で使わない仮想デバイスを外しています（x86 では起動に必要な VGA だけ残します）。その外側で Docker 既定の seccomp と、AppArmor が有効なホストでは `docker-default` プロファイルがかかります
 - firewall コンテナだけは nftables を設定するため root（`NET_ADMIN` のみ、自分の名前空間だけ）ですが、VM からは届きません
 
@@ -158,19 +177,21 @@ bash setup.sh
 
 - 名前が `RUNNER_URL` 由来に変わる場合: 古い名前のスロット（`gha-runner` など）を止めて削除します。ボリュームは残すので、表示されるコマンドで消してください（中身は作り直せるイメージだけです）
 - 既存のボリュームの所有者を qemu ユーザーに変更します
-- `.env` に `KVM_GID`・`COMPOSE_PROJECT_NAME`・`RUNNER_HOST_ADDRESSES` を追記します
+- `.env` の `KVM_GID`・`COMPOSE_PROJECT_NAME`・`GOLDEN_VOLUME`・`RUNNER_HOST_ADDRESSES` を書き換えます。すでにある行はその場で値だけ変え（行の順番やコメントはそのまま）、ない項目は末尾の「Written by setup.sh」の下に追加します。Windows で編集した `.env` の改行（CRLF）は LF に直します
+- イメージを共有する前のバージョンからの更新では、builder が新しくイメージを作るまでスロットは待ちます。スロットのボリュームに残っている古いイメージ（`base.qcow2`・`golden.qcow2`）は vm コンテナが起動時に消します
 
 ## 運用
 
 | やりたいこと | コマンド（このディレクトリで） |
 | --- | --- |
 | ログ（VM のコンソール） | `docker compose logs -f vm`（2 台目以降は `-p REPO-runner-2`） |
+| イメージ作成のログ | `docker compose -p REPO-runner-image logs -f builder` |
 | 停止 / 起動 | `docker compose stop` / `docker compose start`（実行中の job はキャンセルされ、VM は削除） |
 | 再ビルド・再起動 | `bash setup.sh` |
-| 完全に削除 | `docker compose down -v` |
+| 完全に削除 | 各スロットで `docker compose down -v`、続けて `docker compose -p REPO-runner-image --profile builder down` と `docker volume rm REPO-runner_golden` |
 
 - job の流れ: JIT 設定を発行 → 使い捨てディスクで VM 起動 → job を 1 つ実行 → VM が電源を切る → ディスクを削除し、GitHub のランナー登録も消す → 次の VM
-- 準備済みイメージ（`golden.qcow2`）は Debian の更新・rootless Docker・最新の actions/runner を入れたもので、**7 日ごと**（`VM_IMAGE_MAX_AGE_DAYS`）、**runner の新しいリリースが出たとき**、**`guest/` のスクリプトが変わったとき** に作り直します。actions/runner のアーカイブは、リリースに公開されている SHA-256（GitHub のアセットのダイジェストとリリースノート。両方あれば一致が必要）で検証し、一致しなければ展開せずイメージを作りません。バージョンは `.env` の `RUNNER_VERSION` で固定できます（既定は最新）。job はこのイメージを読むだけで、書き込みは使い捨てディスクに行きます
+- 準備済みイメージ（builder が作る `golden-<時刻>.qcow2`。15 分ごとに確認）は Debian の更新・rootless Docker・最新の actions/runner を入れたもので、**7 日ごと**（`VM_IMAGE_MAX_AGE_DAYS`）、**runner の新しいリリースが出たとき**、`guest/` **のスクリプトが変わったとき** に作り直します。actions/runner のアーカイブは、リリースに公開されている SHA-256（GitHub のアセットのダイジェストとリリースノート。両方あれば一致が必要）で検証し、一致しなければ展開せずイメージを作りません。バージョンは `.env` の `RUNNER_VERSION` で固定できます（既定は最新）。job はこのイメージを読むだけで、書き込みは使い捨てディスクに行きます
 - job を待っている VM も `RUNNER_MAX_HOURS`（既定 24 時間）で入れ替えます。job がそれより長い場合は値を増やしてください
 - job ごとに Docker のキャッシュも消えるため、毎回イメージの取得・ビルドを最初から行います。VM の起動に KVM で数十秒かかります
 - arm64 イメージのビルド（QEMU / binfmt）は VM 内で完結します。binfmt はイメージに最初から登録してあるので、`docker buildx build --platform linux/arm64` はそのまま使えます（`docker/setup-qemu-action` は不要です。rootless では binfmt を登録できず失敗することがあります）

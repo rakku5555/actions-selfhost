@@ -2,7 +2,7 @@
 # per job: the VM and its disk are deleted when the job is done.
 #
 #   cp .env.example .env    # RUNNER_URL, RUNNER_LABELS (and GITHUB_TOKEN)
-#   bash setup.sh           # or: docker compose up -d --build
+#   bash setup.sh           # (needed: it creates the image volume, the builder)
 #   bash setup.sh --count 3 # 3 VMs = 3 jobs at the same time
 #
 # The container runs only QEMU, as an unprivileged user (not root) under
@@ -25,7 +25,8 @@
 # Names come from the repository (or organization) of RUNNER_URL: setup.sh
 # writes COMPOSE_PROJECT_NAME=<repo>-runner to .env, which overrides the
 # fallback below (volume <repo>-runner_vm, containers), and the
-# runners / VMs are named <repo>-vm-<random>.
+# runners / VMs are named <repo>-vm-<random>. The prepared images are in the
+# shared volume <repo>-runner_golden (GOLDEN_VOLUME, also set by setup.sh).
 name: gha-runner
 
 services:
@@ -91,13 +92,49 @@ services:
       # The job's one-time runner config and the QEMU monitor; never on disk.
       - /tmp:mode=1777,size=64m
     volumes:
-      # Only images without secrets (base, prepared) and the running job's disk.
+      # Only the running job's disk (encrypted with a key in /tmp).
       - vm:/vm
+      # The prepared images, read-only: a job that breaks out of its VM into
+      # QEMU cannot alter the image the next jobs start from.
+      - golden:/golden:ro
     # A running job gets an ACPI shutdown (the runner cancels it cleanly).
+    stop_grace_period: 3m
+
+  # Builds and updates the prepared VM image for all slots (one per host, own
+  # Compose project <repo>-runner-image with its own firewall; setup.sh starts
+  # it). The only container that may write the image volume.
+  builder:
+    build: .
+    image: gha-runner-vm:latest
+    profiles: [builder]
+    command: ["build"]
+    restart: unless-stopped
+    env_file: .env
+    network_mode: service:firewall
+    depends_on:
+      firewall:
+        condition: service_healthy
+    environment:
+      RUNNER_NAME: ${RUNNER_NAME:-${RUNNER_NAME_PREFIX:-}}
+    devices:
+      - /dev/kvm
+    group_add:
+      - "${KVM_GID:?run setup.sh (it sets KVM_GID, the group of /dev/kvm)}"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    volumes:
+      - golden:/golden
     stop_grace_period: 3m
 
 volumes:
   vm:
+  golden:
+    external: true
+    name: ${GOLDEN_VOLUME:?run setup.sh (it sets GOLDEN_VOLUME and creates the volume)}
 
 networks:
   runner:

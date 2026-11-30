@@ -22,11 +22,12 @@ COPY firewall.sh /usr/local/bin/vm-firewall
 COPY guest/ /usr/local/share/runner-guest/
 RUN chmod 0755 /usr/local/bin/vm-entrypoint /usr/local/bin/vm-firewall
 
-# QEMU runs as this unprivileged user, never as root. /vm (images and the
-# job's disk) belongs to it only; a new volume takes over this ownership.
+# QEMU runs as this unprivileged user, never as root. /vm (the job's disk)
+# and /golden (the prepared images; read-only in the vm containers) belong to
+# it only; a new volume takes over this ownership.
 RUN groupadd -g 10001 qemu \
  && useradd -u 10001 -g 10001 -M -d /nonexistent -s /usr/sbin/nologin qemu \
- && install -d -o qemu -g qemu -m 0700 /vm
+ && install -d -o qemu -g qemu -m 0700 /vm /golden
 USER 10001:10001
 
 VOLUME /vm
