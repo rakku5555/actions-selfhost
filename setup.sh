@@ -140,7 +140,7 @@ if [ -z "$token" ] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1
   token="$(gh auth token)"
 fi
 [ -n "$token" ] || die "a token is needed: put GITHUB_TOKEN in .env, set GITHUB_PAT, or run \`gh auth login\`"
-[[ "$token" =~ ^[A-Za-z0-9_]{20,255}$ ]] || die "the token has unexpected characters"
+[[ "$token" =~ ^[A-Za-z0-9_.-]{20,2048}$ ]] || die "the token has unexpected characters"
 code="$(curl -s -o /dev/null -w '%{http_code}' \
   -H "Authorization: Bearer $token" -H 'Accept: application/vnd.github+json' \
   "https://api.github.com/$scope/actions/runners?per_page=1")"

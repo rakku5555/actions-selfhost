@@ -79,7 +79,8 @@ case "$ARCH" in
   arm64) RUNNER_NAME="${RUNNER_NAME:-${slug:-gha}-vm-arm64}" ;;
   *) die "invalid VM_ARCH \"$ARCH\" (x64 or arm64)" ;;
 esac
-[[ "$GITHUB_TOKEN" =~ ^[A-Za-z0-9_]{20,255}$ ]] \
+# Also the stateless App tokens (ghs_APPID_JWT, about 520 chars with . _ -).
+[[ "$GITHUB_TOKEN" =~ ^[A-Za-z0-9_.-]{20,2048}$ ]] \
   || die "GITHUB_TOKEN is missing or invalid (a token that may manage the self-hosted runners)"
 [[ "$RUNNER_NAME" =~ ^[A-Za-z0-9_.-]{1,50}$ ]] || die "invalid RUNNER_NAME"
 [[ "$RUNNER_GROUP" =~ ^[A-Za-z0-9_.\ -]{0,64}$ ]] || die "invalid RUNNER_GROUP"
